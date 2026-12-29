@@ -13,19 +13,27 @@ pub fn lower(ops: &[Option<i32>]) -> Result<String, &'static str> {
 }
 #[cfg(test)] mod tests { use super::*; #[test] fn add() { assert!(lower(&[Some(1),Some(2),None]).unwrap().contains("add i32 1, 2")); } }
 
-/// Independently validate binary input before lowering. No guest execution.
+/// Validate and lower v0/v1 binary input.
 pub fn lower_binary(bytes: &[u8]) -> Result<String, &'static str> {
+    use atto_assembly::Op;
     atto_assembly_validator::validate(bytes)?;
-    let decoded = atto_assembly::decode(bytes)?;
-    let mut ops = Vec::new();
-    for op in decoded {
+    let mut ir = String::from("define i32 @atto_entry() {\nentry:\n");
+    let mut stack = Vec::<String>::new();
+    for (i, op) in atto_assembly::decode(bytes)?.into_iter().enumerate() {
         match op {
-            atto_assembly::Op::Const(n) => ops.push(Some(n)),
-            atto_assembly::Op::Add => ops.push(None),
-            atto_assembly::Op::Return => break,
+            Op::Const(n) => stack.push(n.to_string()),
+            Op::Return => { let v = stack.pop().ok_or("return")?; ir.push_str(&format!("  ret i32 {v}\n}}\n")); }
+            _ => {
+                let rhs = stack.pop().ok_or("underflow")?;
+                let lhs = stack.pop().ok_or("underflow")?;
+                let opcode = match op { Op::Add=>"add", Op::Sub=>"sub", Op::Mul=>"mul", Op::And=>"and", Op::Or=>"or", Op::Xor=>"xor", _=>return Err("opcode") };
+                let v = format!("%v{i}");
+                ir.push_str(&format!("  {v} = {opcode} i32 {lhs}, {rhs}\n"));
+                stack.push(v);
+            }
         }
     }
-    lower(&ops)
+    Ok(ir)
 }
 #[cfg(test)] mod binary_tests {
     use super::*;
