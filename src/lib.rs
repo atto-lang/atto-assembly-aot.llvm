@@ -49,6 +49,15 @@ pub fn lower(ops: &[Option<i32>]) -> Result<String, &'static str> {
 }
 
 pub fn lower_binary(bytes: &[u8]) -> Result<String, &'static str> {
+    lower_binary_with_limit(bytes, 256)
+}
+
+/// Trusted deployment policy may restrict the accessible prefix of v3 memory.
+/// The physical stack allocation remains 256 bytes. Charge the full allocation.
+/// Cache artifacts by both module identity and limit.
+pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'static str> {
+    if !(4..=256).contains(&limit) { return Err("invalid memory limit".into()); }
+    let max_offset = limit - 4;
     use Step::*;
     let steps = plan(bytes)?;
     let checked = bytes[4] >= 2;
@@ -99,7 +108,7 @@ yes{i}:");
             Load | Store => {
                 let val = if matches!(op, Store) { Some(stack.pop().ok_or("store")?) } else { None };
                 let addr = stack.pop().ok_or("address")?;
-                emit!("  %bad{i} = icmp ugt i32 {addr}, 252
+                emit!("  %bad{i} = icmp ugt i32 {addr}, {max_offset}
   br i1 %bad{i}, label %bounds{i}, label %valid{i}
 bounds{i}:
   ret i32 3
@@ -178,4 +187,12 @@ ok{i}:
     use super::*;
     #[test] fn malformed() { assert!(lower_binary(b"ATAB\0\x02\xff").is_err()); }
     #[test] fn valid() { assert!(lower_binary(b"ATAB\0\x01\x2a\0\0\0\xff").unwrap().contains("ret i32 42")); }
+}
+
+#[test]
+fn deployment_limits() {
+    let module = b"ATAB\x03\x01\0\0\x01\0\x01\0\0\0\0\x30\xff";
+    for limit in [0, 3, 4, 128, 256, 257, u32::MAX] {
+        assert_eq!(lower_binary_with_limit(module, limit).is_ok(), (4..=256).contains(&limit));
+    }
 }
