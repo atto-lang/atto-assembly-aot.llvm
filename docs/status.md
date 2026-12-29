@@ -1,1 +1,1 @@
-Experimental textual LLVM IR lowering for an internal operation list only. Binary validation integration, object emission and native execution are NOT_IMPLEMENTED. No security qualification.
+Host LLVM IR for v0–v3. Checked calls require a valid aligned i32 output. Use a little-endian target for v3. See the conformance PR for native results. Tenant isolation remains unqualified.
