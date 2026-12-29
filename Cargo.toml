@@ -2,3 +2,7 @@
 name = "atto-assembly-llvm"
 version = "0.0.1"
 edition = "2021"
+
+[dependencies]
+atto-assembly = { git = "https://github.com/atto-lang/atto-assembly.rs", rev = "80eb0826f53548e6b93f28f275d4ae7248e9ffa9" }
+atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "7f83784aeec3c21e63bfe940d257e473c83e2905" }
