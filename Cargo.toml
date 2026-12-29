@@ -4,5 +4,5 @@ version = "0.0.1"
 edition = "2021"
 
 [dependencies]
-atto-assembly = { git = "https://github.com/atto-lang/atto-assembly.rs", rev = "80eb0826f53548e6b93f28f275d4ae7248e9ffa9" }
-atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "7f83784aeec3c21e63bfe940d257e473c83e2905" }
+atto-assembly = { git = "https://github.com/atto-lang/atto-assembly.rs", rev = "746781a4be5cc90270685dd1eb6f72bd37b2ef2b" }
+atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "ca6ae0dbc2c30dcd4b8b281edb269925afa50d98" }
