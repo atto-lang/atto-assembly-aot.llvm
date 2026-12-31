@@ -53,7 +53,8 @@ pub fn lower_binary(bytes: &[u8]) -> Result<String, &'static str> {
 }
 
 /// Trusted deployment policy may restrict the accessible prefix of v3 memory.
-/// The physical stack allocation remains 256 bytes. Charge the full allocation.
+/// The physical stack allocation is 260 bytes: 256 guest bytes plus padding that a masked
+/// four-byte access may touch during misspeculation. Charge the full allocation.
 /// Cache artifacts by both module identity and limit.
 pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'static str> {
     if !(4..=256).contains(&limit) { return Err("invalid memory limit".into()); }
@@ -66,8 +67,8 @@ pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'sta
     } else { "define i32 @atto_entry() {\nentry:\n" });
     if bytes[4] == 3 {
         if cfg!(target_endian="big") { return Err("requires little endian"); }
-        ir.push_str("  %mem = alloca [256 x i8], align 4
-  store [256 x i8] zeroinitializer, ptr %mem
+        ir.push_str("  %mem = alloca [260 x i8], align 4
+  store [260 x i8] zeroinitializer, ptr %mem
   %slots = alloca [256 x i32], align 4
 ");
     }
@@ -106,6 +107,9 @@ yes{i}:");
                 emit!("  {v} = load i32, ptr %p{i}");
             }
             Load | Store => {
+                // The branch alone can be mispredicted. Masking keeps even a speculative access
+                // inside the 260-byte frame region. The empty asm hides the branch's range fact,
+                // otherwise the optimizer proves the mask redundant and deletes it.
                 let val = if matches!(op, Store) { Some(stack.pop().ok_or("store")?) } else { None };
                 let addr = stack.pop().ok_or("address")?;
                 emit!("  %bad{i} = icmp ugt i32 {addr}, {max_offset}
@@ -113,7 +117,9 @@ yes{i}:");
 bounds{i}:
   ret i32 3
 valid{i}:
-  %p{i} = getelementptr i8, ptr %mem, i32 {addr}");
+  %opaque{i} = call i32 asm \"\", \"=r,0\"(i32 {addr})
+  %masked{i} = and i32 %opaque{i}, 255
+  %p{i} = getelementptr i8, ptr %mem, i32 %masked{i}");
                 if let Some(val) = val {
                     emit!("  store i32 {val}, ptr %p{i}, align 1");
                     continue;
