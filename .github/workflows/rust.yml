@@ -14,4 +14,4 @@ jobs:
       - run: cargo +stable test --all-targets
       - run: cargo +stable check --all-targets
       - run: clang --version
-      - run: cargo +stable test --test native -- --ignored
+      - run: cargo +stable test -- --ignored

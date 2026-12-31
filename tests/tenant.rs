@@ -1,0 +1,93 @@
+use atto_assembly_llvm::{lower_binary, lower_tenant_module, Clang, ARTIFACT_MARK};
+use std::{io::Write, process::{Command, Stdio}};
+
+const PEEK: &[u8] = b"ATAB\x03\x01\0\0\x01\0\x01\0\0\0\0\x30\x30\xff";
+/// 4 KiB of memory. Spawns kind 0 into a slot read from memory until it succeeds, then follows a pointer.
+const V4: &[u8] = b"ATAB\x04\x0c\x01\0\x01\x01\x01\x01\
+\x27\x20\0\x30\x40\0\x28\x25\
+\x20\0\x30\x30\xff";
+/// 4 KiB of memory, overlapping turns. Every atomic form, at an offset taken from the input.
+const V5: &[u8] = b"ATAB\x05\x0c\x00\x01\0\x01\x01\x01\0\
+\x43\x43\x51\
+\x43\x50\x43\x43\x52\x00\x02\x43\x43\x43\x53\x02\xff";
+const KEY: [u8; 32] = [7; 32];
+
+#[test]
+fn admits_only_validated_programs() {
+    let lower = |programs: &[&[u8]]| lower_tenant_module(programs, &KEY);
+    assert!(lower(&[V5, V4, PEEK]).is_ok());
+    assert!(lower(&[]).is_err());
+    assert!(lower(&vec![PEEK; 65]).is_err());
+    // v0 has no memory profile, and one bad program refuses the whole module
+    assert!(lower(&[b"ATAB\0\x01\0\0\0\0\xff"]).is_err());
+    for program in [PEEK, V4, V5] {
+        for end in 0..program.len() { assert!(lower(&[PEEK, &program[..end]]).is_err()); }
+    }
+    let mut unknown = V4.to_vec();
+    unknown[17] = 2;
+    assert_eq!(lower(&[&unknown, PEEK]).unwrap_err(), "spawn of an unknown kind");
+    // v4 and v5 need a tenant VM
+    assert!(lower_binary(V4).is_err() && lower_binary(V5).is_err());
+}
+
+/// What `clang -O3` makes of the module for `target`.
+fn optimized(ir: &str, target: &str) -> String {
+    let mut clang = Command::new("clang").args(["-target", target, "-Wno-override-module", "-O3", "-S", "-emit-llvm", "-x", "ir", "-", "-o", "-"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    clang.stdin.take().unwrap().write_all(ir.as_bytes()).unwrap();
+    let out = clang.wait_with_output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap()
+}
+fn masks(ir: &str, mask: u32) -> usize {
+    ir.lines().filter(|l| l.contains(" and i32 ") && l.trim_end().ends_with(&format!(", {mask}"))).count()
+}
+
+#[test]
+#[ignore = "requires clang; run explicitly"]
+fn optimizer_keeps_masks_races_and_endless_loops() {
+    // Three addresses and one actor slot in v4, four atomics in v5.
+    let ir = lower_tenant_module(&[V4, V5], &KEY).unwrap();
+    // loop { break if 0 }
+    let spin = b"ATAB\x04\x08\x01\0\0\x01\0\x27\x01\0\0\0\0\x28\x25\x01\0\0\0\0\xff";
+    let spin = lower_tenant_module(&[spin], &KEY).unwrap();
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let out = optimized(&ir, target);
+        assert_eq!((masks(&out, 4095), masks(&out, 15), masks(&out, 4092)), (3, 1, 4), "{target}\n{out}");
+        // Every plain access to the cage stays volatile, so each racing load is read once.
+        assert_eq!(out.matches("volatile").count(), ir.matches("volatile").count(), "{target}");
+        let out = optimized(&spin, target);
+        assert!(out.contains("br label") && !out.contains("unreachable"), "{target}\n{out}");
+    }
+}
+
+/// The one key in an object. More or fewer than one is an error.
+fn key_in(object: &[u8]) -> [u8; 32] {
+    let at: Vec<usize> = object.windows(16).enumerate().filter(|(_, w)| w == ARTIFACT_MARK).map(|(i, _)| i).collect();
+    assert_eq!(at.len(), 1);
+    object[at[0] + 16..at[0] + 48].try_into().unwrap()
+}
+
+#[test]
+#[ignore = "requires clang; run explicitly"]
+fn a_module_carries_the_key_of_its_programs() {
+    let clang = Clang::new("clang").unwrap();
+    let mut seen = Vec::new();
+    for programs in [&[V4][..], &[V5], &[V4, V5], &[V5, V4]] {
+        let key = clang.tenant_artifact_key(programs);
+        assert_eq!(key_in(&clang.compile_tenant_module(programs).unwrap()), key);
+        seen.push(key);
+    }
+    for i in 0..V5.len() {
+        let mut changed = V5.to_vec();
+        changed[i] ^= 1;
+        seen.push(clang.tenant_artifact_key(&[&changed]));
+    }
+    let count = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), count);
+}
+
+#[test]
+fn a_missing_clang_is_an_error() { assert!(Clang::new("/nonexistent/clang").is_err()); }
