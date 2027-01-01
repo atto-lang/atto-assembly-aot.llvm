@@ -217,7 +217,10 @@ next{i}:");
             }
             Myself => {
                 frame.actor_slot(ir, i, &stack.pop().ok_or("slot")?);
-                emit!("  store atomic i64 %self, ptr %at{i} seq_cst, align 8");
+                // The host marks references it hands out with the top bit, but not the one it passes to a
+                // turn. Without it a tenant's first actor is 0, which means an empty slot.
+                emit!("  %me{i} = or i64 %self, -9223372036854775808
+  store atomic i64 %me{i}, ptr %at{i} seq_cst, align 8");
                 continue;
             }
             Input => { stack.push("%word".into()); continue; }

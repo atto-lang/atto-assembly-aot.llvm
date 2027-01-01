@@ -100,7 +100,7 @@ const V6: &[u8] = b"ATAB\x06\x08\x00\x02\
 #[test]
 fn v6_stores_only_its_own_reference() {
     let ir = lower_tenant_module(&[V6], &KEY).unwrap();
-    assert_eq!(ir.matches("store atomic i64 %self, ptr %at").count(), 1);
+    assert_eq!(ir.matches("store atomic i64 %me").count(), 1);
     assert!(ir.contains("i32 128,"), "an actor that names itself has slots");
     assert!(lower_binary(V6).is_err());
 }
