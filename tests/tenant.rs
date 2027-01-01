@@ -91,3 +91,33 @@ fn a_module_carries_the_key_of_its_programs() {
 
 #[test]
 fn a_missing_clang_is_an_error() { assert!(Clang::new("/nonexistent/clang").is_err()); }
+
+/// 1 + f(1), and an actor that keeps its own reference.
+const V6: &[u8] = b"ATAB\x06\x08\x00\x02\
+\x01\0\x01\x01\0\x20\0\xff\
+\0\0\x01\x01\x01\x03\0\0\0\x44\x01\x01\0\0\0\x01\x01\0\0\0\x22\0\x02\xff";
+
+#[test]
+fn v6_stores_only_its_own_reference() {
+    let ir = lower_tenant_module(&[V6], &KEY).unwrap();
+    assert_eq!(ir.matches("store atomic i64 %self, ptr %at").count(), 1);
+    assert!(ir.contains("i32 128,"), "an actor that names itself has slots");
+    assert!(lower_binary(V6).is_err());
+}
+
+#[test]
+#[ignore = "requires clang; run explicitly"]
+fn clang_refuses_a_stack_frame_over_the_limit() {
+    let clang = |ir: &str| {
+        let mut clang = Command::new("clang").args(["-Wno-override-module", "-Werror=frame-larger-than", "-c", "-x", "ir", "-", "-o", "-"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        clang.stdin.take().unwrap().write_all(ir.as_bytes()).unwrap();
+        clang.wait().unwrap().success()
+    };
+    let ir = lower_tenant_module(&[V6], &KEY).unwrap();
+    assert!(clang(&ir));
+    // Without optimization the frame holds all 256 locals, so a limit of 512 bytes is too small.
+    let strict = ir.replace("\"warn-stack-size\"=\"65536\"", "\"warn-stack-size\"=\"512\"");
+    assert_ne!(strict, ir);
+    assert!(!clang(&strict));
+}

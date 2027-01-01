@@ -61,7 +61,7 @@ pub fn lower_binary(bytes: &[u8]) -> Result<String, &'static str> {
 /// Cache artifacts by both module identity and limit.
 pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'static str> {
     if !(4..=256).contains(&limit) { return Err("invalid memory limit"); }
-    if matches!(bytes.get(4), Some(4..=5)) { return Err("v4 and v5 run only in a tenant VM"); }
+    if matches!(bytes.get(4), Some(4..=6)) { return Err("v4 to v6 run only in a tenant VM"); }
     let steps = plan(bytes)?;
     let checked = bytes[4] >= 2;
     let mut ir = String::from(if checked {
@@ -81,7 +81,7 @@ pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'sta
 }
 
 /// The function around a body. `%mem` and `%slots` are its guest memory and locals. A tenant turn
-/// also has `%word`, its input, and `%api`, `%instance`, `%output` and `%reply` for host calls.
+/// also has `%word`, its input, and `%api`, `%instance`, `%self`, `%output` and `%reply` for host calls.
 struct Frame {
     tenant: bool,
     max_offset: u32,
@@ -155,7 +155,7 @@ fn body(ir: &mut String, steps: Vec<Step>, frame: &Frame) -> Result<String, &'st
     macro_rules! emit { ($($t:tt)*) => {{ ir.push_str(&format!($($t)*)); ir.push('\n'); }} }
     for (i, op) in steps.into_iter().enumerate() {
         let v = format!("%v{i}");
-        if !frame.tenant && matches!(op, Spawn(_) | Send | Stop | Input) { return Err("host"); }
+        if !frame.tenant && matches!(op, Spawn(_) | Send | Stop | Myself | Input) { return Err("host"); }
         match op {
             Const(n) => { stack.push(n.to_string()); continue; }
             If => {
@@ -214,6 +214,11 @@ next{i}:");
                     continue;
                 }
                 emit!("  {v} = load {access}i32, ptr %p{i}, align 1");
+            }
+            Myself => {
+                frame.actor_slot(ir, i, &stack.pop().ok_or("slot")?);
+                emit!("  store atomic i64 %self, ptr %at{i} seq_cst, align 8");
+                continue;
             }
             Input => { stack.push("%word".into()); continue; }
             AtomicLoad => {
@@ -351,6 +356,9 @@ pub const TENANT_GUEST_ABI: u32 = 4;
 /// Follows guest memory. A masked access may touch four of these; 16 keeps the runtime's alignment.
 const TENANT_PADDING_BYTES: u32 = 16;
 const TENANT_SCRATCH_BYTES: u32 = 64;
+/// Largest stack frame a turn may have. It must stay well below the host's 1 MiB stack guard, so that no
+/// frame can reach past the guard. clang refuses a larger one.
+const TENANT_FRAME_BYTES: u32 = 64 << 10;
 const RESTARTABLE: u32 = 1;
 /// Turns of one actor may overlap. A host that cannot do that refuses the module.
 const CONCURRENT: u32 = 2;
@@ -372,15 +380,15 @@ pub fn lower_tenant_module(programs: &[&[u8]], key: &[u8; 32]) -> Result<String,
     for (i, bytes) in programs.iter().enumerate() {
         let program = match bytes.get(4) {
             Some(&3) => structured::Program { memory: 256, parallel: false, steps: plan(bytes)? },
-            Some(4..=5) => structured::plan_tenant(bytes)?,
-            _ => return Err("tenant programs must be v3, v4 or v5"),
+            Some(4..=6) => structured::plan_tenant(bytes)?,
+            _ => return Err("tenant programs must be v3 to v6"),
         };
         if program.steps.iter().any(|s| matches!(s, Step::Spawn(kind) if usize::from(*kind) >= programs.len())) {
             return Err("spawn of an unknown kind");
         }
-        let calls = program.steps.iter().any(|s| matches!(s, Step::Spawn(_) | Step::Send | Step::Stop));
+        let calls = program.steps.iter().any(|s| matches!(s, Step::Spawn(_) | Step::Send | Step::Stop | Step::Myself));
         // The three offsets into the cage come from the host, not the guest.
-        ir.push_str(&format!("define internal i64 @atto_turn_{i}(ptr %api, ptr %instance, ptr %cage, i64 %self, i32 %state, i32 %input, i32 %input_length, i32 %output, i32 %capacity) nounwind {{
+        ir.push_str(&format!("define internal i64 @atto_turn_{i}(ptr %api, ptr %instance, ptr %cage, i64 %self, i32 %state, i32 %input, i32 %input_length, i32 %output, i32 %capacity) nounwind \"warn-stack-size\"=\"{TENANT_FRAME_BYTES}\" {{
 entry:
   %slots = alloca [256 x i32], align 4
   %wrong = icmp ne i32 %input_length, 4
@@ -401,8 +409,8 @@ room:
   %reply = getelementptr i8, ptr %cage, i64 %output64
   %word = load volatile i32, ptr %source, align 1
 "));
-        // v5 programs ask for their input. Memory is shared by turns that overlap.
-        if bytes[4] != 5 { ir.push_str("  store volatile i32 %word, ptr %mem, align 1\n"); }
+        // From v5 on, programs ask for their input. Memory is shared by turns that overlap.
+        if bytes[4] < 5 { ir.push_str("  store volatile i32 %word, ptr %mem, align 1\n"); }
         let frame = Frame { tenant: true, max_offset: program.memory - 4, mask: program.memory - 1 };
         let result = body(&mut ir, program.steps, &frame)?;
         ir.push_str(&format!("  store volatile i32 {result}, ptr %reply, align 1\n  ret i64 4\n}}\n"));
@@ -429,7 +437,7 @@ pub struct Clang { path: PathBuf, version: Vec<u8>, flags: Vec<&'static str> }
 impl Clang {
     /// Asks the clang at `path` for its version, which becomes part of every artifact key.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, String> {
-        let mut flags = vec!["--no-default-config", "-O2", "-fPIC", "-Wno-override-module"];
+        let mut flags = vec!["--no-default-config", "-O2", "-fPIC", "-Wno-override-module", "-Werror=frame-larger-than"];
         // Otherwise Linux gets calls into the compiler's support library, which a guest may not import.
         if cfg!(target_arch="aarch64") { flags.push("-mno-outline-atomics"); }
         let mut clang = Self { path: path.into(), version: Vec::new(), flags };
@@ -466,13 +474,13 @@ impl Clang {
         part(include_bytes!("../Cargo.toml")); // pins the validator
         part(&self.version); // names the target too
         part(self.flags.join(" ").as_bytes());
-        for n in [TENANT_GUEST_ABI, TENANT_PADDING_BYTES, TENANT_SCRATCH_BYTES, ACTOR_SLOTS] { part(&n.to_le_bytes()); }
+        for n in [TENANT_GUEST_ABI, TENANT_PADDING_BYTES, TENANT_SCRATCH_BYTES, TENANT_FRAME_BYTES, ACTOR_SLOTS] { part(&n.to_le_bytes()); }
         part(&(programs.len() as u64).to_le_bytes());
         for program in programs { part(program); }
         hash.finalize().into()
     }
 
-    /// Compile v3, v4 and v5 programs into one object that exports `ores_vm_guest_module` and
+    /// Compile v3 to v6 programs into one object that exports `ores_vm_guest_module` and
     /// `atto_artifact_key`. See [`lower_tenant_module`].
     pub fn compile_tenant_module(&self, programs: &[&[u8]]) -> Result<Vec<u8>, String> {
         let ir = lower_tenant_module(programs, &self.tenant_artifact_key(programs))?;
