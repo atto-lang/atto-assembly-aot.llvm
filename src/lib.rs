@@ -74,7 +74,7 @@ pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'sta
   %slots = alloca [256 x i64], align 8
 ");
     }
-    let result = body(&mut ir, steps, &Frame { tenant: false, size: limit, mask: 255 })?;
+    let result = body(&mut ir, steps, &Frame { tenant: false, restarts: false, size: limit, mask: 255 })?;
     ir.push_str(&if checked { format!("  store i32 {result}, ptr %out, align 4\n  ret i32 0\n}}\n") }
         else { format!("  ret i32 {result}\n}}\n") });
     Ok(ir)
@@ -84,6 +84,8 @@ pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'sta
 /// also has `%word`, its input, and `%api`, `%instance`, `%self`, `%output` and `%reply` for host calls.
 struct Frame {
     tenant: bool,
+    /// From v7 on a trap goes to the block `failed`, which has the host end the turn and restart the actor.
+    restarts: bool,
     /// Bytes that the program may use.
     size: u32,
     /// Memory size minus one. Eight bytes past the memory must also belong to the region, or four without v7.
@@ -93,7 +95,8 @@ struct Frame {
 impl Frame {
     /// How a trap leaves the program: a positive status, or its negation for the tenant VM.
     fn trap(&self, status: u8) -> String {
-        if self.tenant { format!("ret i64 -{status}") } else { format!("ret i32 {status}") }
+        if self.restarts { "br label %failed".into() }
+        else if self.tenant { format!("ret i64 -{status}") } else { format!("ret i32 {status}") }
     }
 
     /// Turns that overlap share guest memory, so a plain access may race. LLVM leaves the value of an
@@ -147,7 +150,6 @@ slot{i}:
 const SEND: u32 = 24;
 const SPAWN: u32 = 32;
 const STOP: u32 = 40;
-#[cfg(feature = "commit-test")]
 const TRAP: u32 = 48;
 const COMMIT: u32 = 56;
 
@@ -526,12 +528,7 @@ fn commit_fault(ir: &mut String, message: Type) {
     let Some((value, _)) = FAULT.get() else { return };
     let ty = llvm(message);
     ir.push_str(&format!("  %fault.hit = icmp eq {ty} %word, {value}
-  br i1 %fault.hit, label %fault, label %nofault
-fault:
-  %trap.field = getelementptr i8, ptr %api, i32 {TRAP}
-  %trap = load ptr, ptr %trap.field, align 8
-  call void %trap()
-  unreachable
+  br i1 %fault.hit, label %failed, label %nofault
 nofault:
 "));
 }
@@ -612,10 +609,20 @@ room:
         if let Some(store) = &store {
             store.load(&mut ir, program.steps.iter().any(Step::writes_memory));
         }
-        let frame = Frame { tenant: true, size: program.memory, mask: program.memory - 1 };
+        let frame = Frame { tenant: true, restarts: program.commits, size: program.memory, mask: program.memory - 1 };
         let result = body(&mut ir, program.steps, &frame)?;
         if let Some(store) = &store { store.commit(&mut ir, program.message); }
-        ir.push_str(&format!("  store volatile {reply} {result}, ptr %reply, align 1\n  ret i64 {reply_bytes}\n}}\n"));
+        ir.push_str(&format!("  store volatile {reply} {result}, ptr %reply, align 1\n  ret i64 {reply_bytes}\n"));
+        if program.commits {
+            // The host does not come back. If it did, this would still be an error, and nothing was committed.
+            ir.push_str(&format!("failed:
+  %trap.field = getelementptr i8, ptr %api, i32 {TRAP}
+  %trap = load ptr, ptr %trap.field, align 8
+  call void %trap()
+  ret i64 -8
+"));
+        }
+        ir.push_str("}\n");
         let flags = RESTARTABLE | if program.parallel { CONCURRENT } else { 0 } | if program.commits { COMMITS } else { 0 };
         let stored = store.map_or(0, |s| s.bytes());
         // OresVmGuestKind: turn, state, heap, scratch, instance, stored, flags
