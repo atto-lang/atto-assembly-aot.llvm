@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use atto_assembly_validator::structured::{self, Rmw, Step, ACTOR_SLOTS};
+use atto_assembly_validator::structured::{self, Op64, Rmw, Step, Type, ACTOR_SLOTS};
 use sha2::{Digest, Sha256};
 use std::{io::Write, path::PathBuf, process::{Command, Stdio}};
 
@@ -61,7 +61,7 @@ pub fn lower_binary(bytes: &[u8]) -> Result<String, &'static str> {
 /// Cache artifacts by both module identity and limit.
 pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'static str> {
     if !(4..=256).contains(&limit) { return Err("invalid memory limit"); }
-    if matches!(bytes.get(4), Some(4..=6)) { return Err("v4 to v6 run only in a tenant VM"); }
+    if matches!(bytes.get(4), Some(4..=7)) { return Err("v4 to v7 run only in a tenant VM"); }
     let steps = plan(bytes)?;
     let checked = bytes[4] >= 2;
     let mut ir = String::from(if checked {
@@ -71,21 +71,22 @@ pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'sta
         if cfg!(target_endian="big") { return Err("requires little endian"); }
         ir.push_str("  %mem = alloca [260 x i8], align 4
   store [260 x i8] zeroinitializer, ptr %mem
-  %slots = alloca [256 x i32], align 4
+  %slots = alloca [256 x i64], align 8
 ");
     }
-    let result = body(&mut ir, steps, &Frame { tenant: false, max_offset: limit - 4, mask: 255 })?;
+    let result = body(&mut ir, steps, &Frame { tenant: false, size: limit, mask: 255 })?;
     ir.push_str(&if checked { format!("  store i32 {result}, ptr %out, align 4\n  ret i32 0\n}}\n") }
         else { format!("  ret i32 {result}\n}}\n") });
     Ok(ir)
 }
 
-/// The function around a body. `%mem` and `%slots` are its guest memory and locals. A tenant turn
+/// The function around a body. `%mem` and `%slots` are its guest memory and locals, eight bytes each. A tenant turn
 /// also has `%word`, its input, and `%api`, `%instance`, `%self`, `%output` and `%reply` for host calls.
 struct Frame {
     tenant: bool,
-    max_offset: u32,
-    /// Memory size minus one. Four bytes past the memory must also belong to the region.
+    /// Bytes that the program may use.
+    size: u32,
+    /// Memory size minus one. Eight bytes past the memory must also belong to the region, or four without v7.
     mask: u32,
 }
 
@@ -99,9 +100,9 @@ impl Frame {
     /// ordinary racing load undefined and may read it twice. A volatile one is read once.
     fn access(&self) -> &'static str { if self.tenant { "volatile " } else { "" } }
 
-    /// Defines `%p{i}`, the host address of a four-byte guest access.
-    fn address(&self, ir: &mut String, i: usize, addr: &str, atomic: bool) {
-        let max = self.max_offset;
+    /// Defines `%p{i}`, the host address of a guest access of `bytes` bytes.
+    fn address(&self, ir: &mut String, i: usize, addr: &str, bytes: u32, atomic: bool) {
+        let max = self.size - bytes;
         ir.push_str(&format!("  %bad{i} = icmp ugt i32 {addr}, {max}
   br i1 %bad{i}, label %bounds{i}, label %valid{i}
 bounds{i}:
@@ -146,6 +147,9 @@ slot{i}:
 const SEND: u32 = 24;
 const SPAWN: u32 = 32;
 const STOP: u32 = 40;
+#[cfg(feature = "commit-test")]
+const TRAP: u32 = 48;
+const COMMIT: u32 = 56;
 
 fn body(ir: &mut String, steps: Vec<Step>, frame: &Frame) -> Result<String, &'static str> {
     use Step::*;
@@ -155,9 +159,10 @@ fn body(ir: &mut String, steps: Vec<Step>, frame: &Frame) -> Result<String, &'st
     macro_rules! emit { ($($t:tt)*) => {{ ir.push_str(&format!($($t)*)); ir.push('\n'); }} }
     for (i, op) in steps.into_iter().enumerate() {
         let v = format!("%v{i}");
-        if !frame.tenant && matches!(op, Spawn(_) | Send | Stop | Myself | Input) { return Err("host"); }
+        if !frame.tenant && matches!(op, Spawn(_) | Send | Send64 | Stop | Myself | Input | Input64) { return Err("host"); }
         match op {
             Const(n) => { stack.push(n.to_string()); continue; }
+            Const64(n) => { stack.push(n.to_string()); continue; }
             If => {
                 let c = stack.pop().ok_or("condition")?;
                 blocks.push(i);
@@ -195,25 +200,27 @@ next{i}:");
                 emit!("  br label %loop{id}\nexit{id}:");
                 continue;
             }
-            Get(n) | Set(n) => {
-                emit!("  %p{i} = getelementptr i32, ptr %slots, i32 {n}");
-                if matches!(op, Set(_)) {
+            Get(n) | Set(n) | Get64(n) | Set64(n) => {
+                let ty = if matches!(op, Get(_) | Set(_)) { "i32" } else { "i64" };
+                emit!("  %p{i} = getelementptr i64, ptr %slots, i32 {n}");
+                if matches!(op, Set(_) | Set64(_)) {
                     let val = stack.pop().ok_or("set")?;
-                    emit!("  store i32 {val}, ptr %p{i}");
+                    emit!("  store {ty} {val}, ptr %p{i}");
                     continue;
                 }
-                emit!("  {v} = load i32, ptr %p{i}");
+                emit!("  {v} = load {ty}, ptr %p{i}");
             }
-            Load | Store => {
-                let val = if matches!(op, Store) { Some(stack.pop().ok_or("store")?) } else { None };
+            Load | Store | Load64 | Store64 => {
+                let (ty, bytes) = if matches!(op, Load | Store) { ("i32", 4) } else { ("i64", 8) };
+                let val = if matches!(op, Store | Store64) { Some(stack.pop().ok_or("store")?) } else { None };
                 let addr = stack.pop().ok_or("address")?;
-                frame.address(ir, i, &addr, false);
+                frame.address(ir, i, &addr, bytes, false);
                 let access = frame.access();
                 if let Some(val) = val {
-                    emit!("  store {access}i32 {val}, ptr %p{i}, align 1");
+                    emit!("  store {access}{ty} {val}, ptr %p{i}, align 1");
                     continue;
                 }
-                emit!("  {v} = load {access}i32, ptr %p{i}, align 1");
+                emit!("  {v} = load {access}{ty}, ptr %p{i}, align 1");
             }
             Myself => {
                 frame.actor_slot(ir, i, &stack.pop().ok_or("slot")?);
@@ -223,20 +230,20 @@ next{i}:");
   store atomic i64 %me{i}, ptr %at{i} seq_cst, align 8");
                 continue;
             }
-            Input => { stack.push("%word".into()); continue; }
+            Input | Input64 => { stack.push("%word".into()); continue; }
             AtomicLoad => {
-                frame.address(ir, i, &stack.pop().ok_or("address")?, true);
+                frame.address(ir, i, &stack.pop().ok_or("address")?, 4, true);
                 emit!("  {v} = load atomic i32, ptr %p{i} seq_cst, align 4");
             }
             AtomicStore => {
                 let val = stack.pop().ok_or("store")?;
-                frame.address(ir, i, &stack.pop().ok_or("address")?, true);
+                frame.address(ir, i, &stack.pop().ok_or("address")?, 4, true);
                 emit!("  store atomic i32 {val}, ptr %p{i} seq_cst, align 4");
                 continue;
             }
             AtomicRmw(update) => {
                 let val = stack.pop().ok_or("update")?;
-                frame.address(ir, i, &stack.pop().ok_or("address")?, true);
+                frame.address(ir, i, &stack.pop().ok_or("address")?, 4, true);
                 let update = match update {
                     Rmw::Add => "add",
                     Rmw::And => "and",
@@ -249,7 +256,7 @@ next{i}:");
             AtomicCas => {
                 let new = stack.pop().ok_or("new value")?;
                 let expected = stack.pop().ok_or("expected value")?;
-                frame.address(ir, i, &stack.pop().ok_or("address")?, true);
+                frame.address(ir, i, &stack.pop().ok_or("address")?, 4, true);
                 emit!("  %pair{i} = cmpxchg ptr %p{i}, i32 {expected}, i32 {new} seq_cst seq_cst, align 4
   {v} = extractvalue {{ i32, i1 }} %pair{i}, 0");
             }
@@ -268,8 +275,9 @@ filled{i}:
 done{i}:
   {v} = zext i1 %some{i} to i32");
             }
-            Send | Stop => {
-                let val = if matches!(op, Send) { Some(stack.pop().ok_or("message")?) } else { None };
+            Send | Send64 | Stop => {
+                let (ty, bytes) = if matches!(op, Send64) { ("i64", 8) } else { ("i32", 4) };
+                let val = if matches!(op, Send | Send64) { Some(stack.pop().ok_or("message")?) } else { None };
                 frame.actor_slot(ir, i, &stack.pop().ok_or("slot")?);
                 // An empty slot gives 0 without calling the host.
                 emit!("  %target{i} = load atomic i64, ptr %at{i} seq_cst, align 8
@@ -278,10 +286,10 @@ done{i}:
 call{i}:");
                 if let Some(val) = val {
                     // The turn writes its reply here only when it ends, so the space is free now.
-                    emit!("  store volatile i32 {val}, ptr %reply, align 1
+                    emit!("  store volatile {ty} {val}, ptr %reply, align 1
   %field{i} = getelementptr i8, ptr %api, i32 {SEND}
   %f{i} = load ptr, ptr %field{i}, align 8
-  %took{i} = call i32 %f{i}(i64 %target{i}, i32 %output, i32 4)");
+  %took{i} = call i32 %f{i}(i64 %target{i}, i32 %output, i32 {bytes})");
                 } else {
                     emit!("  %field{i} = getelementptr i8, ptr %api, i32 {STOP}
   %f{i} = load ptr, ptr %field{i}, align 8
@@ -292,6 +300,30 @@ call{i}:");
   br label %done{i}
 done{i}:
   {v} = phi i32 [ 0, %slot{i} ], [ %one{i}, %call{i} ]");
+            }
+            Extend => {
+                let x = stack.pop().ok_or("extend")?;
+                emit!("  {v} = sext i32 {x} to i64");
+            }
+            Narrow => {
+                let x = stack.pop().ok_or("narrow")?;
+                emit!("  {v} = trunc i64 {x} to i32
+  %back{i} = sext i32 {v} to i64
+  %lost{i} = icmp ne i64 %back{i}, {x}
+  br i1 %lost{i}, label %overflow{i}, label %ok{i}
+overflow{i}:
+  {}
+ok{i}:", frame.trap(2));
+            }
+            Fail => {
+                // What follows is never reached, but it still needs a block.
+                emit!("  {}\nafter{i}:", frame.trap(8));
+                continue;
+            }
+            Binary64(op) => {
+                let y = stack.pop().ok_or("rhs")?;
+                let x = stack.pop().ok_or("lhs")?;
+                binary64(ir, i, op, &x, &y, frame);
             }
             Binary(n) => {
                 let y = stack.pop().ok_or("rhs")?;
@@ -354,9 +386,161 @@ ok{i}:
     Ok(result.clone())
 }
 
+/// Defines `%v{i}`. Traps instead of wrapping: 1 zero divisor, 2 no room in an i64 and 8 shift count.
+fn binary64(ir: &mut String, i: usize, op: Op64, x: &str, y: &str, frame: &Frame) {
+    macro_rules! emit { ($($t:tt)*) => {{ ir.push_str(&format!($($t)*)); ir.push('\n'); }} }
+    let plain = |name: &str| format!("  %v{i} = {name} i64 {x}, {y}");
+    let compare = |cc: &str| format!("  %c{i} = icmp {cc} i64 {x}, {y}\n  %v{i} = zext i1 %c{i} to i32");
+    match op {
+        Op64::Add | Op64::Sub | Op64::Mul => {
+            let name = match op { Op64::Add => "sadd", Op64::Sub => "ssub", _ => "smul" };
+            emit!("  %pair{i} = call {{ i64, i1 }} @llvm.{name}.with.overflow.i64(i64 {x}, i64 {y})
+  %o{i} = extractvalue {{ i64, i1 }} %pair{i}, 1
+  br i1 %o{i}, label %overflow{i}, label %ok{i}
+overflow{i}:
+  {}
+ok{i}:
+  %v{i} = extractvalue {{ i64, i1 }} %pair{i}, 0", frame.trap(2));
+        }
+        Op64::Div | Op64::Rem => {
+            emit!("  %z{i} = icmp eq i64 {y}, 0
+  br i1 %z{i}, label %zero{i}, label %nz{i}
+zero{i}:
+  {}
+nz{i}:
+  %n{i} = icmp eq i64 {y}, -1", frame.trap(1));
+            if op == Op64::Div {
+                emit!("  %m{i} = icmp eq i64 {x}, {}
+  %o{i} = and i1 %m{i}, %n{i}
+  br i1 %o{i}, label %overflow{i}, label %ok{i}
+overflow{i}:
+  {}
+ok{i}:
+  %v{i} = sdiv i64 {x}, {y}", i64::MIN, frame.trap(2));
+            } else {
+                // The remainder by -1 is that by 1. For the smallest i64 LLVM leaves the first undefined.
+                emit!("  %d{i} = select i1 %n{i}, i64 1, i64 {y}
+  %v{i} = srem i64 {x}, %d{i}");
+            }
+        }
+        Op64::And => emit!("{}", plain("and")),
+        Op64::Or => emit!("{}", plain("or")),
+        Op64::Xor => emit!("{}", plain("xor")),
+        Op64::Shl | Op64::ShrS | Op64::ShrU => {
+            emit!("  %far{i} = icmp ugt i64 {y}, 63
+  br i1 %far{i}, label %count{i}, label %ok{i}
+count{i}:
+  {}
+ok{i}:", frame.trap(8));
+            emit!("{}", plain(match op { Op64::Shl => "shl", Op64::ShrS => "ashr", _ => "lshr" }));
+        }
+        Op64::Eq => emit!("{}", compare("eq")),
+        Op64::Ne => emit!("{}", compare("ne")),
+        Op64::Lt => emit!("{}", compare("slt")),
+        Op64::Le => emit!("{}", compare("sle")),
+        Op64::Gt => emit!("{}", compare("sgt")),
+        Op64::Ge => emit!("{}", compare("sge")),
+    }
+}
+
+/// What a v7 actor keeps, outside the cage and right after its actor slots: a version, padding, and two
+/// copies of its state. The version picks the copy in use. A kill can land anywhere, so a turn writes the
+/// other copy and then has the host switch to it. Copy 0 is not written before the first switch, so an actor
+/// starts with zeros. Turns that overlap keep nothing, and use the version only to commit their messages.
+struct Store { kept: u32, slots: u32, memory: u32, parallel: bool }
+
+/// Bytes before the first copy.
+const COPIES: u32 = 8;
+
+fn copy(ir: &mut String, to: &str, from: &str, bytes: u32) {
+    if bytes > 0 { ir.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr {to}, ptr {from}, i64 {bytes}, i1 false)\n")); }
+}
+
+impl Store {
+    fn bytes(&self) -> u32 { if self.parallel { COPIES } else { COPIES + 2 * (self.kept + self.slots) } }
+
+    /// Defines `%{name}`, the address of the copy that `version` names, and `%{name}.slots`.
+    fn copy_of(&self, ir: &mut String, name: &str, version: &str) {
+        ir.push_str(&format!("  %{name}.which = and i32 {version}, 1
+  %{name}.offset = mul i32 %{name}.which, {}
+  %{name}.at = add i32 %{name}.offset, {COPIES}
+  %{name} = getelementptr i8, ptr %stored, i32 %{name}.at
+  %{name}.slots = getelementptr i8, ptr %{name}, i32 {}
+", self.kept + self.slots, self.kept));
+    }
+
+    /// Loads what the last turn that finished kept. A turn that failed may have left anything in the memory
+    /// and in the slots, so each turn starts from that.
+    fn load(&self, ir: &mut String, stores: bool) {
+        if self.parallel { return; }
+        ir.push_str(&format!("  %stored = getelementptr i8, ptr %instance, i32 {}
+  %version = load atomic i32, ptr %stored acquire, align 8
+", self.slots));
+        self.copy_of(ir, "old", "%version");
+        copy(ir, "%mem", "%old", self.kept);
+        copy(ir, "%instance", "%old.slots", self.slots);
+        if stores && self.kept < self.memory {
+            ir.push_str(&format!("  %rest = getelementptr i8, ptr %mem, i32 {}
+  call void @llvm.memset.p0.i64(ptr %rest, i8 0, i64 {}, i1 false)
+", self.kept, self.memory - self.kept));
+        }
+    }
+
+    /// Writes the copy that is not in use and has the host switch to it.
+    fn commit(&self, ir: &mut String, message: Type) {
+        let _ = message;
+        if self.parallel { ir.push_str("  %next = add i32 1, 0\n"); } else {
+            // 0 would mean that nothing was ever kept.
+            ir.push_str("  %after = add i32 %version, 1
+  %wrapped = icmp eq i32 %after, 0
+  %next.safe = select i1 %wrapped, i32 2, i32 %after
+");
+            #[cfg(feature = "commit-test")]
+            let next = if matches!(FAULT.get(), Some((_, true))) { "1" } else { "%next.safe" };
+            #[cfg(not(feature = "commit-test"))]
+            let next = "%next.safe";
+            ir.push_str(&format!("  %next = add i32 {next}, 0\n"));
+            self.copy_of(ir, "new", "%next");
+            let half = self.kept / 16 * 8;
+            copy(ir, "%new", "%mem", half);
+            #[cfg(feature = "commit-test")]
+            commit_fault(ir, message);
+            ir.push_str(&format!("  %new.half = getelementptr i8, ptr %new, i32 {half}
+  %mem.half = getelementptr i8, ptr %mem, i32 {half}
+"));
+            copy(ir, "%new.half", "%mem.half", self.kept - half);
+            copy(ir, "%new.slots", "%instance", self.slots);
+        }
+        ir.push_str(&format!("  %commit.field = getelementptr i8, ptr %api, i32 {COMMIT}
+  %commit = load ptr, ptr %commit.field, align 8
+  call void %commit(i32 0, i32 %next)
+"));
+    }
+}
+
+#[cfg(feature = "commit-test")]
+thread_local! { static FAULT: std::cell::Cell<Option<(i64, bool)>> = const { std::cell::Cell::new(None) }; }
+
+#[cfg(feature = "commit-test")]
+fn commit_fault(ir: &mut String, message: Type) {
+    let Some((value, _)) = FAULT.get() else { return };
+    let ty = llvm(message);
+    ir.push_str(&format!("  %fault.hit = icmp eq {ty} %word, {value}
+  br i1 %fault.hit, label %fault, label %nofault
+fault:
+  %trap.field = getelementptr i8, ptr %api, i32 {TRAP}
+  %trap = load ptr, ptr %trap.field, align 8
+  call void %trap()
+  unreachable
+nofault:
+"));
+}
+
+fn llvm(ty: Type) -> &'static str { match ty { Type::I32 => "i32", Type::I64 => "i64" } }
+
 /// `ORES_VM_GUEST_ABI_VERSION` this module targets, from atto-source.llvm `TenantVmGuestAbi.h`.
 pub const TENANT_GUEST_ABI: u32 = 4;
-/// Follows guest memory. A masked access may touch four of these; 16 keeps the runtime's alignment.
+/// Follows guest memory. A masked access may touch eight of these; 16 keeps the runtime's alignment.
 const TENANT_PADDING_BYTES: u32 = 16;
 const TENANT_SCRATCH_BYTES: u32 = 64;
 /// Largest stack frame a turn may have. It must stay well below the host's 1 MiB stack guard, so that no
@@ -365,6 +549,8 @@ const TENANT_FRAME_BYTES: u32 = 64 << 10;
 const RESTARTABLE: u32 = 1;
 /// Turns of one actor may overlap. A host that cannot do that refuses the module.
 const CONCURRENT: u32 = 2;
+/// What a turn sends, spawns and stops counts once it commits. All of v7 does that.
+const COMMITS: u32 = 4;
 
 /// Marks the artifact key in a compiled tenant module. The 32-byte key follows it.
 pub const ARTIFACT_MARK: &[u8; 16] = b"ATTO-ARTIFACT-1\0";
@@ -372,34 +558,42 @@ pub const ARTIFACT_MARK: &[u8; 16] = b"ATTO-ARTIFACT-1\0";
 /// The LLVM IR of a tenant VM guest module, carrying `key`. Program `i` becomes actor kind `i`.
 ///
 /// It means the same as the module that `compile_tenant_module` of the Cranelift backend builds: the
-/// same exports, memory, statuses and host calls. See atto-assembly `spec/v5-tenant.md`.
+/// same exports, memory, statuses and host calls. See atto-assembly `spec/v5-tenant.md` and `spec/v7-actors.md`.
 ///
 /// Every program is validated here.
 pub fn lower_tenant_module(programs: &[&[u8]], key: &[u8; 32]) -> Result<String, &'static str> {
     if !(1..=64).contains(&programs.len()) { return Err("program count"); }
     if cfg!(target_endian="big") { return Err("little endian required"); }
-    let mut ir = String::new();
+    let mut ir = String::from(INTRINSICS);
     let mut kinds = Vec::new();
     for (i, bytes) in programs.iter().enumerate() {
         let program = match bytes.get(4) {
-            Some(&3) => structured::Program { memory: 256, parallel: false, steps: plan(bytes)? },
-            Some(4..=6) => structured::plan_tenant(bytes)?,
-            _ => return Err("tenant programs must be v3 to v6"),
+            Some(&3) => structured::Program {
+                memory: 256, parallel: false, message: Type::I32, reply: Type::I32, commits: false, kept: 0, steps: plan(bytes)?,
+            },
+            Some(4..=7) => structured::plan_tenant(bytes)?,
+            _ => return Err("tenant programs must be v3 to v7"),
         };
         if program.steps.iter().any(|s| matches!(s, Step::Spawn(kind) if usize::from(*kind) >= programs.len())) {
             return Err("spawn of an unknown kind");
         }
-        let calls = program.steps.iter().any(|s| matches!(s, Step::Spawn(_) | Step::Send | Step::Stop | Step::Myself));
+        let calls = program.steps.iter().any(Step::uses_slots);
+        let instance = if calls { ACTOR_SLOTS * 8 } else { 0 };
+        let (input_bytes, reply_bytes) = (program.message.bytes(), program.reply.bytes());
+        // Messages are sent from there too. Checked first, so that a turn that has committed can reply.
+        let wide = program.reply == Type::I64 || program.steps.iter().any(|s| matches!(s, Step::Send64));
+        let room = if wide { 8 } else { 4 };
+        let (message, reply) = (llvm(program.message), llvm(program.reply));
         // The three offsets into the cage come from the host, not the guest.
         ir.push_str(&format!("define internal i64 @atto_turn_{i}(ptr %api, ptr %instance, ptr %cage, i64 %self, i32 %state, i32 %input, i32 %input_length, i32 %output, i32 %capacity) nounwind \"warn-stack-size\"=\"{TENANT_FRAME_BYTES}\" {{
 entry:
-  %slots = alloca [256 x i32], align 4
-  %wrong = icmp ne i32 %input_length, 4
+  %slots = alloca [256 x i64], align 8
+  %wrong = icmp ne i32 %input_length, {input_bytes}
   br i1 %wrong, label %badinput, label %sized
 badinput:
   ret i64 -4
 sized:
-  %short = icmp ult i32 %capacity, 4
+  %short = icmp ult i32 %capacity, {room}
   br i1 %short, label %noroom, label %room
 noroom:
   ret i64 -5
@@ -410,17 +604,22 @@ room:
   %source = getelementptr i8, ptr %cage, i64 %input64
   %output64 = zext i32 %output to i64
   %reply = getelementptr i8, ptr %cage, i64 %output64
-  %word = load volatile i32, ptr %source, align 1
+  %word = load volatile {message}, ptr %source, align 1
 "));
         // From v5 on, programs ask for their input. Memory is shared by turns that overlap.
         if bytes[4] < 5 { ir.push_str("  store volatile i32 %word, ptr %mem, align 1\n"); }
-        let frame = Frame { tenant: true, max_offset: program.memory - 4, mask: program.memory - 1 };
+        let store = program.commits.then_some(Store { kept: program.kept, slots: instance, memory: program.memory, parallel: program.parallel });
+        if let Some(store) = &store {
+            store.load(&mut ir, program.steps.iter().any(Step::writes_memory));
+        }
+        let frame = Frame { tenant: true, size: program.memory, mask: program.memory - 1 };
         let result = body(&mut ir, program.steps, &frame)?;
-        ir.push_str(&format!("  store volatile i32 {result}, ptr %reply, align 1\n  ret i64 4\n}}\n"));
-        let flags = RESTARTABLE | if program.parallel { CONCURRENT } else { 0 };
-        let instance = if calls { ACTOR_SLOTS * 8 } else { 0 };
+        if let Some(store) = &store { store.commit(&mut ir, program.message); }
+        ir.push_str(&format!("  store volatile {reply} {result}, ptr %reply, align 1\n  ret i64 {reply_bytes}\n}}\n"));
+        let flags = RESTARTABLE | if program.parallel { CONCURRENT } else { 0 } | if program.commits { COMMITS } else { 0 };
+        let stored = store.map_or(0, |s| s.bytes());
         // OresVmGuestKind: turn, state, heap, scratch, instance, stored, flags
-        kinds.push(format!("{KIND} {{ ptr @atto_turn_{i}, i32 {}, i32 0, i32 {TENANT_SCRATCH_BYTES}, i32 {instance}, i32 0, i32 {flags} }}",
+        kinds.push(format!("{KIND} {{ ptr @atto_turn_{i}, i32 {}, i32 0, i32 {TENANT_SCRATCH_BYTES}, i32 {instance}, i32 {stored}, i32 {flags} }}",
             program.memory + TENANT_PADDING_BYTES));
     }
     let count = programs.len();
@@ -432,6 +631,12 @@ room:
 ", kinds.join(", ")));
     Ok(ir)
 }
+const INTRINSICS: &str = "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)
+declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+";
 const KIND: &str = "{ ptr, i32, i32, i32, i32, i32, i32 }";
 
 /// A clang that builds tenant modules for the machine it runs on. The host chooses it, never a tenant.
@@ -480,14 +685,26 @@ impl Clang {
         for n in [TENANT_GUEST_ABI, TENANT_PADDING_BYTES, TENANT_SCRATCH_BYTES, TENANT_FRAME_BYTES, ACTOR_SLOTS] { part(&n.to_le_bytes()); }
         part(&(programs.len() as u64).to_le_bytes());
         for program in programs { part(program); }
+        #[cfg(feature = "commit-test")]
+        part(format!("{:?}", FAULT.get()).as_bytes());
         hash.finalize().into()
     }
 
-    /// Compile v3 to v6 programs into one object that exports `ores_vm_guest_module` and
+    /// Compile v3 to v7 programs into one object that exports `ores_vm_guest_module` and
     /// `atto_artifact_key`. See [`lower_tenant_module`].
     pub fn compile_tenant_module(&self, programs: &[&[u8]]) -> Result<Vec<u8>, String> {
         let ir = lower_tenant_module(programs, &self.tenant_artifact_key(programs))?;
         self.run(&["-c", "-x", "ir", "-", "-o", "-"], ir.as_bytes())
+    }
+
+    /// Only for tests. A turn that gets the message `message` fails in the middle of its commit. With
+    /// `unsafe_commit` every turn also writes over the copy in use, which shows that a test can tell.
+    #[cfg(feature = "commit-test")]
+    pub fn compile_with_commit_fault(&self, programs: &[&[u8]], message: i64, unsafe_commit: bool) -> Result<Vec<u8>, String> {
+        FAULT.set(Some((message, unsafe_commit)));
+        let module = self.compile_tenant_module(programs);
+        FAULT.set(None);
+        module
     }
 }
 #[cfg(test)] mod binary_tests {

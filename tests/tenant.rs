@@ -121,3 +121,34 @@ fn clang_refuses_a_stack_frame_over_the_limit() {
     assert_ne!(strict, ir);
     assert!(!clang(&strict));
 }
+
+/// 4 KiB of memory, of which 16 bytes are kept, and messages of eight bytes. Writes and reads eight bytes at
+/// offsets taken from the message, and sends the sum to the actor in slot 3.
+const V7: &[u8] = b"ATAB\x07\x0c\x01\x02\x10\0\x01\0\x01\x02\x02\x01\
+\x43\x73\x43\x75\
+\x43\x73\x74\x43\x61\x21\0\
+\x01\x03\0\0\0\x20\0\x41\x72\xff";
+
+#[test]
+fn v7_commits_every_turn() {
+    let ir = lower_tenant_module(&[V7], &KEY).unwrap();
+    // 8 + 2 * (16 kept + 128 for the slots), and restartable, serial and committing.
+    assert!(ir.contains("i32 128, i32 296, i32 5 }"), "{ir}");
+    assert_eq!(ir.matches("call void %commit(i32 0, i32 %next)").count(), 1);
+    assert!(lower_binary(V7).is_err());
+    for end in 0..V7.len() { assert!(lower_tenant_module(&[&V7[..end]], &KEY).is_err()); }
+}
+
+#[test]
+#[ignore = "requires clang; run explicitly"]
+fn optimizer_keeps_masks_of_eight_bytes_and_the_order_of_a_commit() {
+    let ir = lower_tenant_module(&[V7], &KEY).unwrap();
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let out = optimized(&ir, target);
+        assert_eq!((masks(&out, 4095), masks(&out, 15)), (2, 1), "{target}\n{out}");
+        // The state is written before the switch, and the reply after it.
+        let (before, after) = out.split_once("call void %commit(").unwrap();
+        assert!(before.rfind("%new").is_some() && !after.contains("%new"), "{target}\n{out}");
+        assert!(after.contains("ptr %reply"), "{target}\n{out}");
+    }
+}
