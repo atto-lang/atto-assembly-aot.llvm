@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
-use atto_assembly_validator::structured::{self, Step};
+use atto_assembly_validator::structured::{self, Rmw, Step, ACTOR_SLOTS};
+use sha2::{Digest, Sha256};
+use std::{io::Write, path::PathBuf, process::{Command, Stdio}};
+
 fn plan(bytes: &[u8]) -> Result<Vec<Step>, &'static str> {
     if bytes.get(4) == Some(&3) { return structured::plan(bytes); }
     atto_assembly_validator::validate(bytes)?;
@@ -57,9 +60,8 @@ pub fn lower_binary(bytes: &[u8]) -> Result<String, &'static str> {
 /// four-byte access may touch during misspeculation. Charge the full allocation.
 /// Cache artifacts by both module identity and limit.
 pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'static str> {
-    if !(4..=256).contains(&limit) { return Err("invalid memory limit".into()); }
-    let max_offset = limit - 4;
-    use Step::*;
+    if !(4..=256).contains(&limit) { return Err("invalid memory limit"); }
+    if matches!(bytes.get(4), Some(4..=5)) { return Err("v4 and v5 run only in a tenant VM"); }
     let steps = plan(bytes)?;
     let checked = bytes[4] >= 2;
     let mut ir = String::from(if checked {
@@ -72,11 +74,88 @@ pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'sta
   %slots = alloca [256 x i32], align 4
 ");
     }
+    let result = body(&mut ir, steps, &Frame { tenant: false, max_offset: limit - 4, mask: 255 })?;
+    ir.push_str(&if checked { format!("  store i32 {result}, ptr %out, align 4\n  ret i32 0\n}}\n") }
+        else { format!("  ret i32 {result}\n}}\n") });
+    Ok(ir)
+}
+
+/// The function around a body. `%mem` and `%slots` are its guest memory and locals. A tenant turn
+/// also has `%word`, its input, and `%api`, `%instance`, `%output` and `%reply` for host calls.
+struct Frame {
+    tenant: bool,
+    max_offset: u32,
+    /// Memory size minus one. Four bytes past the memory must also belong to the region.
+    mask: u32,
+}
+
+impl Frame {
+    /// How a trap leaves the program: a positive status, or its negation for the tenant VM.
+    fn trap(&self, status: u8) -> String {
+        if self.tenant { format!("ret i64 -{status}") } else { format!("ret i32 {status}") }
+    }
+
+    /// Turns that overlap share guest memory, so a plain access may race. LLVM leaves the value of an
+    /// ordinary racing load undefined and may read it twice. A volatile one is read once.
+    fn access(&self) -> &'static str { if self.tenant { "volatile " } else { "" } }
+
+    /// Defines `%p{i}`, the host address of a four-byte guest access.
+    fn address(&self, ir: &mut String, i: usize, addr: &str, atomic: bool) {
+        let max = self.max_offset;
+        ir.push_str(&format!("  %bad{i} = icmp ugt i32 {addr}, {max}
+  br i1 %bad{i}, label %bounds{i}, label %valid{i}
+bounds{i}:
+  {}
+valid{i}:
+", self.trap(3)));
+        if atomic {
+            ir.push_str(&format!("  %low{i} = and i32 {addr}, 3
+  %odd{i} = icmp ne i32 %low{i}, 0
+  br i1 %odd{i}, label %misaligned{i}, label %aligned{i}
+misaligned{i}:
+  {}
+aligned{i}:
+", self.trap(6)));
+        }
+        // The branch alone can be mispredicted. Masking keeps even a speculative access inside the
+        // memory and its padding, and an atomic one aligned. The empty asm hides the branch's range
+        // fact, otherwise the optimizer proves the mask redundant and deletes it.
+        let mask = if atomic { self.mask & !3 } else { self.mask };
+        ir.push_str(&format!("  %opaque{i} = call i32 asm \"\", \"=r,0\"(i32 {addr})
+  %masked{i} = and i32 %opaque{i}, {mask}
+  %p{i} = getelementptr i8, ptr %mem, i32 %masked{i}
+"));
+    }
+
+    /// Defines `%at{i}`, the address of an actor slot. A slot number past the table traps, and the
+    /// mask keeps a mispredicted check inside the table.
+    fn actor_slot(&self, ir: &mut String, i: usize, slot: &str) {
+        ir.push_str(&format!("  %far{i} = icmp uge i32 {slot}, {ACTOR_SLOTS}
+  br i1 %far{i}, label %noslot{i}, label %slot{i}
+noslot{i}:
+  {}
+slot{i}:
+  %opaque{i} = call i32 asm \"\", \"=r,0\"(i32 {slot})
+  %masked{i} = and i32 %opaque{i}, {}
+  %at{i} = getelementptr i64, ptr %instance, i32 %masked{i}
+", self.trap(7), ACTOR_SLOTS - 1));
+    }
+}
+
+/// Byte offsets of the calls in `OresVmHostApi`.
+const SEND: u32 = 24;
+const SPAWN: u32 = 32;
+const STOP: u32 = 40;
+
+fn body(ir: &mut String, steps: Vec<Step>, frame: &Frame) -> Result<String, &'static str> {
+    use Step::*;
     let mut stack = Vec::<String>::new();
     let mut blocks = Vec::new();
+    let mut loops = Vec::new();
     macro_rules! emit { ($($t:tt)*) => {{ ir.push_str(&format!($($t)*)); ir.push('\n'); }} }
     for (i, op) in steps.into_iter().enumerate() {
         let v = format!("%v{i}");
+        if !frame.tenant && matches!(op, Spawn(_) | Send | Stop | Input) { return Err("host"); }
         match op {
             Const(n) => { stack.push(n.to_string()); continue; }
             If => {
@@ -97,6 +176,25 @@ yes{i}:");
                 emit!("  br label %join{id}\njoin{id}:");
                 continue;
             }
+            // A loop may run forever. LLVM allows that, because no function here is `mustprogress`.
+            Loop => {
+                loops.push(i);
+                emit!("  br label %loop{i}\nloop{i}:");
+                continue;
+            }
+            BreakIf => {
+                let c = stack.pop().ok_or("condition")?;
+                let id = loops.last().ok_or("loop")?;
+                emit!("  %test{i} = icmp ne i32 {c}, 0
+  br i1 %test{i}, label %exit{id}, label %next{i}
+next{i}:");
+                continue;
+            }
+            EndLoop => {
+                let id = loops.pop().ok_or("loop")?;
+                emit!("  br label %loop{id}\nexit{id}:");
+                continue;
+            }
             Get(n) | Set(n) => {
                 emit!("  %p{i} = getelementptr i32, ptr %slots, i32 {n}");
                 if matches!(op, Set(_)) {
@@ -107,24 +205,85 @@ yes{i}:");
                 emit!("  {v} = load i32, ptr %p{i}");
             }
             Load | Store => {
-                // The branch alone can be mispredicted. Masking keeps even a speculative access
-                // inside the 260-byte frame region. The empty asm hides the branch's range fact,
-                // otherwise the optimizer proves the mask redundant and deletes it.
                 let val = if matches!(op, Store) { Some(stack.pop().ok_or("store")?) } else { None };
                 let addr = stack.pop().ok_or("address")?;
-                emit!("  %bad{i} = icmp ugt i32 {addr}, {max_offset}
-  br i1 %bad{i}, label %bounds{i}, label %valid{i}
-bounds{i}:
-  ret i32 3
-valid{i}:
-  %opaque{i} = call i32 asm \"\", \"=r,0\"(i32 {addr})
-  %masked{i} = and i32 %opaque{i}, 255
-  %p{i} = getelementptr i8, ptr %mem, i32 %masked{i}");
+                frame.address(ir, i, &addr, false);
+                let access = frame.access();
                 if let Some(val) = val {
-                    emit!("  store i32 {val}, ptr %p{i}, align 1");
+                    emit!("  store {access}i32 {val}, ptr %p{i}, align 1");
                     continue;
                 }
-                emit!("  {v} = load i32, ptr %p{i}, align 1");
+                emit!("  {v} = load {access}i32, ptr %p{i}, align 1");
+            }
+            Input => { stack.push("%word".into()); continue; }
+            AtomicLoad => {
+                frame.address(ir, i, &stack.pop().ok_or("address")?, true);
+                emit!("  {v} = load atomic i32, ptr %p{i} seq_cst, align 4");
+            }
+            AtomicStore => {
+                let val = stack.pop().ok_or("store")?;
+                frame.address(ir, i, &stack.pop().ok_or("address")?, true);
+                emit!("  store atomic i32 {val}, ptr %p{i} seq_cst, align 4");
+                continue;
+            }
+            AtomicRmw(update) => {
+                let val = stack.pop().ok_or("update")?;
+                frame.address(ir, i, &stack.pop().ok_or("address")?, true);
+                let update = match update {
+                    Rmw::Add => "add",
+                    Rmw::And => "and",
+                    Rmw::Or => "or",
+                    Rmw::Xor => "xor",
+                    Rmw::Swap => "xchg",
+                };
+                emit!("  {v} = atomicrmw {update} ptr %p{i}, i32 {val} seq_cst, align 4");
+            }
+            AtomicCas => {
+                let new = stack.pop().ok_or("new value")?;
+                let expected = stack.pop().ok_or("expected value")?;
+                frame.address(ir, i, &stack.pop().ok_or("address")?, true);
+                emit!("  %pair{i} = cmpxchg ptr %p{i}, i32 {expected}, i32 {new} seq_cst seq_cst, align 4
+  {v} = extractvalue {{ i32, i1 }} %pair{i}, 0");
+            }
+            Spawn(kind) => {
+                frame.actor_slot(ir, i, &stack.pop().ok_or("slot")?);
+                // A refused spawn leaves the slot as it was. Another turn may use the same slot at
+                // this moment, so nothing is written back and the write is atomic.
+                emit!("  %field{i} = getelementptr i8, ptr %api, i32 {SPAWN}
+  %f{i} = load ptr, ptr %field{i}, align 8
+  %actor{i} = call i64 %f{i}(i32 {kind})
+  %some{i} = icmp ne i64 %actor{i}, 0
+  br i1 %some{i}, label %filled{i}, label %done{i}
+filled{i}:
+  store atomic i64 %actor{i}, ptr %at{i} seq_cst, align 8
+  br label %done{i}
+done{i}:
+  {v} = zext i1 %some{i} to i32");
+            }
+            Send | Stop => {
+                let val = if matches!(op, Send) { Some(stack.pop().ok_or("message")?) } else { None };
+                frame.actor_slot(ir, i, &stack.pop().ok_or("slot")?);
+                // An empty slot gives 0 without calling the host.
+                emit!("  %target{i} = load atomic i64, ptr %at{i} seq_cst, align 8
+  %some{i} = icmp ne i64 %target{i}, 0
+  br i1 %some{i}, label %call{i}, label %done{i}
+call{i}:");
+                if let Some(val) = val {
+                    // The turn writes its reply here only when it ends, so the space is free now.
+                    emit!("  store volatile i32 {val}, ptr %reply, align 1
+  %field{i} = getelementptr i8, ptr %api, i32 {SEND}
+  %f{i} = load ptr, ptr %field{i}, align 8
+  %took{i} = call i32 %f{i}(i64 %target{i}, i32 %output, i32 4)");
+                } else {
+                    emit!("  %field{i} = getelementptr i8, ptr %api, i32 {STOP}
+  %f{i} = load ptr, ptr %field{i}, align 8
+  %took{i} = call i32 %f{i}(i64 %target{i})");
+                }
+                emit!("  %yes{i} = icmp ne i32 %took{i}, 0
+  %one{i} = zext i1 %yes{i} to i32
+  br label %done{i}
+done{i}:
+  {v} = phi i32 [ 0, %slot{i} ], [ %one{i}, %call{i} ]");
             }
             Binary(n) => {
                 let y = stack.pop().ok_or("rhs")?;
@@ -138,17 +297,17 @@ valid{i}:
                         emit!("  %z{i} = icmp eq i32 {y}, 0
   br i1 %z{i}, label %zero{i}, label %nz{i}
 zero{i}:
-  ret i32 1
-nz{i}:");
+  {}
+nz{i}:", frame.trap(1));
                         if n == 8 {
                             emit!("  %m{i} = icmp eq i32 {x}, -2147483648
   %n{i} = icmp eq i32 {y}, -1
   %o{i} = and i1 %m{i}, %n{i}
   br i1 %o{i}, label %overflow{i}, label %ok{i}
 overflow{i}:
-  ret i32 2
+  {}
 ok{i}:
-  {v} = sdiv i32 {x}, {y}");
+  {v} = sdiv i32 {x}, {y}", frame.trap(2));
                         } else if n == 10 {
                             emit!("  %a{i} = sext i32 {x} to i64
   %b{i} = sext i32 {y} to i64
@@ -184,10 +343,141 @@ ok{i}:
         stack.push(v);
     }
     let [result] = stack.as_slice() else { return Err("result"); };
-    if checked { emit!("  store i32 {result}, ptr %out, align 4\n  ret i32 0"); }
-    else { emit!("  ret i32 {result}"); }
-    ir.push_str("}\n");
+    Ok(result.clone())
+}
+
+/// `ORES_VM_GUEST_ABI_VERSION` this module targets, from atto-source.llvm `TenantVmGuestAbi.h`.
+pub const TENANT_GUEST_ABI: u32 = 4;
+/// Follows guest memory. A masked access may touch four of these; 16 keeps the runtime's alignment.
+const TENANT_PADDING_BYTES: u32 = 16;
+const TENANT_SCRATCH_BYTES: u32 = 64;
+const RESTARTABLE: u32 = 1;
+/// Turns of one actor may overlap. A host that cannot do that refuses the module.
+const CONCURRENT: u32 = 2;
+
+/// Marks the artifact key in a compiled tenant module. The 32-byte key follows it.
+pub const ARTIFACT_MARK: &[u8; 16] = b"ATTO-ARTIFACT-1\0";
+
+/// The LLVM IR of a tenant VM guest module, carrying `key`. Program `i` becomes actor kind `i`.
+///
+/// It means the same as the module that `compile_tenant_module` of the Cranelift backend builds: the
+/// same exports, memory, statuses and host calls. See atto-assembly `spec/v5-tenant.md`.
+///
+/// Every program is validated here.
+pub fn lower_tenant_module(programs: &[&[u8]], key: &[u8; 32]) -> Result<String, &'static str> {
+    if !(1..=64).contains(&programs.len()) { return Err("program count"); }
+    if cfg!(target_endian="big") { return Err("little endian required"); }
+    let mut ir = String::new();
+    let mut kinds = Vec::new();
+    for (i, bytes) in programs.iter().enumerate() {
+        let program = match bytes.get(4) {
+            Some(&3) => structured::Program { memory: 256, parallel: false, steps: plan(bytes)? },
+            Some(4..=5) => structured::plan_tenant(bytes)?,
+            _ => return Err("tenant programs must be v3, v4 or v5"),
+        };
+        if program.steps.iter().any(|s| matches!(s, Step::Spawn(kind) if usize::from(*kind) >= programs.len())) {
+            return Err("spawn of an unknown kind");
+        }
+        let calls = program.steps.iter().any(|s| matches!(s, Step::Spawn(_) | Step::Send | Step::Stop));
+        // The three offsets into the cage come from the host, not the guest.
+        ir.push_str(&format!("define internal i64 @atto_turn_{i}(ptr %api, ptr %instance, ptr %cage, i64 %self, i32 %state, i32 %input, i32 %input_length, i32 %output, i32 %capacity) nounwind {{
+entry:
+  %slots = alloca [256 x i32], align 4
+  %wrong = icmp ne i32 %input_length, 4
+  br i1 %wrong, label %badinput, label %sized
+badinput:
+  ret i64 -4
+sized:
+  %short = icmp ult i32 %capacity, 4
+  br i1 %short, label %noroom, label %room
+noroom:
+  ret i64 -5
+room:
+  %state64 = zext i32 %state to i64
+  %mem = getelementptr i8, ptr %cage, i64 %state64
+  %input64 = zext i32 %input to i64
+  %source = getelementptr i8, ptr %cage, i64 %input64
+  %output64 = zext i32 %output to i64
+  %reply = getelementptr i8, ptr %cage, i64 %output64
+  %word = load volatile i32, ptr %source, align 1
+"));
+        // v5 programs ask for their input. Memory is shared by turns that overlap.
+        if bytes[4] != 5 { ir.push_str("  store volatile i32 %word, ptr %mem, align 1\n"); }
+        let frame = Frame { tenant: true, max_offset: program.memory - 4, mask: program.memory - 1 };
+        let result = body(&mut ir, program.steps, &frame)?;
+        ir.push_str(&format!("  store volatile i32 {result}, ptr %reply, align 1\n  ret i64 4\n}}\n"));
+        let flags = RESTARTABLE | if program.parallel { CONCURRENT } else { 0 };
+        let instance = if calls { ACTOR_SLOTS * 8 } else { 0 };
+        // OresVmGuestKind: turn, state, heap, scratch, instance, stored, flags
+        kinds.push(format!("{KIND} {{ ptr @atto_turn_{i}, i32 {}, i32 0, i32 {TENANT_SCRATCH_BYTES}, i32 {instance}, i32 0, i32 {flags} }}",
+            program.memory + TENANT_PADDING_BYTES));
+    }
+    let count = programs.len();
+    let receipt: String = ARTIFACT_MARK.iter().chain(key).map(|b| format!("\\{b:02X}")).collect();
+    // OresVmGuestModule: abi_version, kind_count, kinds
+    ir.push_str(&format!("@atto_kinds = internal constant [{count} x {KIND}] [{}], align 8
+@ores_vm_guest_module = constant {{ i32, i32, ptr }} {{ i32 {TENANT_GUEST_ABI}, i32 {count}, ptr @atto_kinds }}, align 8
+@atto_artifact_key = constant [48 x i8] c\"{receipt}\"
+", kinds.join(", ")));
     Ok(ir)
+}
+const KIND: &str = "{ ptr, i32, i32, i32, i32, i32, i32 }";
+
+/// A clang that builds tenant modules for the machine it runs on. The host chooses it, never a tenant.
+pub struct Clang { path: PathBuf, version: Vec<u8>, flags: Vec<&'static str> }
+
+impl Clang {
+    /// Asks the clang at `path` for its version, which becomes part of every artifact key.
+    pub fn new(path: impl Into<PathBuf>) -> Result<Self, String> {
+        let mut flags = vec!["--no-default-config", "-O2", "-fPIC", "-Wno-override-module"];
+        // Otherwise Linux gets calls into the compiler's support library, which a guest may not import.
+        if cfg!(target_arch="aarch64") { flags.push("-mno-outline-atomics"); }
+        let mut clang = Self { path: path.into(), version: Vec::new(), flags };
+        clang.version = clang.run(&["--version"], b"")?;
+        if clang.version.is_empty() { return Err("clang gave no version".into()); }
+        Ok(clang)
+    }
+
+    /// Runs with an empty environment, because variables can change what clang does.
+    fn run(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+        let mut child = Command::new(&self.path).env_clear().args(&self.flags).args(args)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|e| format!("clang: {e}"))?;
+        // clang reads all of its input before it writes. If it stops early, its message says why.
+        let written = child.stdin.take().ok_or("clang input")?.write_all(input);
+        let out = child.wait_with_output().map_err(|e| format!("clang: {e}"))?;
+        if !out.status.success() { return Err(format!("clang: {}", String::from_utf8_lossy(&out.stderr))); }
+        written.map_err(|e| format!("clang: {e}"))?;
+        Ok(out.stdout)
+    }
+
+    /// Key of the module that `compile_tenant_module` builds from these programs here.
+    ///
+    /// It covers every program byte and its position, this compiler and its dependencies, clang's
+    /// version, target and flags, the guest ABI and the fixed sizes. A host works out the key from the
+    /// tenant's programs and refuses a library that carries another one. The key is not a signature:
+    /// see atto-assembly `spec/artifact-key.md`.
+    pub fn tenant_artifact_key(&self, programs: &[&[u8]]) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        // Each part is preceded by its length, so no two lists of parts run together.
+        let mut part = |bytes: &[u8]| { hash.update((bytes.len() as u64).to_le_bytes()); hash.update(bytes); };
+        part(ARTIFACT_MARK);
+        part(include_bytes!("lib.rs"));
+        part(include_bytes!("../Cargo.toml")); // pins the validator
+        part(&self.version); // names the target too
+        part(self.flags.join(" ").as_bytes());
+        for n in [TENANT_GUEST_ABI, TENANT_PADDING_BYTES, TENANT_SCRATCH_BYTES, ACTOR_SLOTS] { part(&n.to_le_bytes()); }
+        part(&(programs.len() as u64).to_le_bytes());
+        for program in programs { part(program); }
+        hash.finalize().into()
+    }
+
+    /// Compile v3, v4 and v5 programs into one object that exports `ores_vm_guest_module` and
+    /// `atto_artifact_key`. See [`lower_tenant_module`].
+    pub fn compile_tenant_module(&self, programs: &[&[u8]]) -> Result<Vec<u8>, String> {
+        let ir = lower_tenant_module(programs, &self.tenant_artifact_key(programs))?;
+        self.run(&["-c", "-x", "ir", "-", "-o", "-"], ir.as_bytes())
+    }
 }
 #[cfg(test)] mod binary_tests {
     use super::*;

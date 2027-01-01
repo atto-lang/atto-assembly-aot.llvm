@@ -55,4 +55,4 @@ Validated AttoAssembly module
 
 ## Status
 
-Initial implementation planned.
+Host functions and tenant VM modules work. See [docs/status.md](docs/status.md).
