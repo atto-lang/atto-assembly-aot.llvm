@@ -208,7 +208,31 @@ fn optimizer_keeps_the_masks_of_every_loop() {
             let masked = format!("%{access}.masked");
             assert!(out.contains(&format!("{masked} = and i64 ")) && out.contains(&format!(", i64 {masked}")), "{target}: {access}\n{out}");
         }
+        // The place of the kept tail, where it is read and where it is written, in each of the two bodies.
+        // Clang may make it a choice between two constants.
+        let places = out.lines().filter(|l| l.contains(" and i64 %which.opaque") && l.trim_end().ends_with(", 1")
+            || l.contains(" trunc i64 %which.opaque") && l.trim_end().ends_with(" to i1")).count();
+        assert_eq!((places, out.matches("%which.opaque").count()), (4, 8), "{target}\n{out}");
         // Five plain accesses in each of the two bodies. Some may share a mask, because their offsets are the same.
         assert!(out.lines().filter(|l| l.contains(" and i64 ") && l.trim_end().ends_with(", 4095")).count() >= 2, "{target}\n{out}");
     }
+}
+
+/// The same in what clang makes of it for this machine. `objdump` comes with clang or binutils.
+#[test]
+#[ignore = "requires clang; run explicitly"]
+fn machine_code_keeps_the_masks_of_every_loop() {
+    let path = std::env::temp_dir().join(format!("atto-llvm-tenant9-{}.o", std::process::id()));
+    std::fs::write(&path, Clang::new("clang").unwrap().compile_tenant_module(&[&v9()]).unwrap()).unwrap();
+    let dump = Command::new("objdump").arg("-d").arg(&path).output();
+    std::fs::remove_file(&path).unwrap();
+    let text = String::from_utf8(dump.unwrap().stdout).unwrap();
+    let (mut count, mut name) = ([0; 3], None);
+    for line in text.lines() {
+        if line.ends_with(">:") { name = ["atto_copy", "atto_compare", "atto_clear"].iter().position(|n| line.contains(n)); }
+        let is_mask = line.split_whitespace().any(|word| matches!(word, "and" | "andq" | "andl"));
+        if let (Some(name), true) = (name, is_mask) { count[name] += 1; }
+    }
+    // Two in each of four loops. Two in each of two loops. One in one loop.
+    assert!(count[0] >= 8 && count[1] >= 4 && count[2] >= 1, "{count:?}\n{text}");
 }

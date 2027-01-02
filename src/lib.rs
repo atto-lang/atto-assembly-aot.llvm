@@ -120,6 +120,13 @@ fn copy_range(ir: &mut String, to: Range, from: Range, length: &str) {
     ir.push_str(&format!("  call void @atto_copy(ptr {}, i64 {}, i64 {}, ptr {}, i64 {}, i64 {}, i64 {length})\n", to.0, to.1, to.2, from.0, from.1, from.2));
 }
 
+/// Defines `%which{i}`, one of the two places of the kept tail, from `%high{i}`. That comes from a word that also holds a length from
+/// the guest. The mask keeps the place one of the two when the check of that length is mispredicted. The empty asm keeps the optimizer
+/// from proving it redundant.
+fn place(i: usize) -> String {
+    format!("  %which.opaque{i} = call i64 asm \"\", \"=r,0\"(i64 %high{i})\n  %which{i} = and i64 %which.opaque{i}, 1\n")
+}
+
 impl Frame {
     fn turn(&self) -> Result<TurnMemory, &'static str> { self.turn.ok_or("turn") }
     fn memory<'a>(&self, at: &'a str) -> Range<'a> { Range("%mem", at, self.mask) }
@@ -508,9 +515,9 @@ fits{i}:
                 emit!("  %p{i} = getelementptr i8, ptr %instance, i32 {}
   %about{i} = load i64, ptr %p{i}, align 8
   %length{i} = and i64 %about{i}, {}
-  %which{i} = lshr i64 %about{i}, 32
-  %offset{i} = mul i64 %which{i}, {}
-  %place{i} = getelementptr i8, ptr %places, i64 %offset{i}", turn.about, u32::MAX, turn.most + 8);
+  %high{i} = lshr i64 %about{i}, 32
+{}  %offset{i} = mul i64 %which{i}, {}
+  %place{i} = getelementptr i8, ptr %places, i64 %offset{i}", turn.about, u32::MAX, place(i), turn.most + 8);
                 frame.take(ir, i, &format!("%length{i}"));
                 copy_range(ir, frame.memory(&format!("%old{i}")), Range(&format!("%place{i}"), "0", turn.most - 1), &format!("%length{i}"));
                 stack.push(format!("%old{i}"));
@@ -528,12 +535,12 @@ full{i}:
 fits{i}:
   %before{i} = load i64, ptr %committed, align 8
   %used{i} = lshr i64 %before{i}, 32
-  %which{i} = xor i64 %used{i}, 1
-  %offset{i} = mul i64 %which{i}, {}
-  %place{i} = getelementptr i8, ptr %places, i64 %offset{i}", turn.most, frame.trap(9), turn.most + 8);
+  %high{i} = xor i64 %used{i}, 1
+{}  %offset{i} = mul i64 %which{i}, {}
+  %place{i} = getelementptr i8, ptr %places, i64 %offset{i}", turn.most, frame.trap(9), place(i), turn.most + 8);
                 copy_range(ir, Range(&format!("%place{i}"), "0", turn.most - 1), frame.memory(&at), &length);
-                emit!("  %high{i} = shl i64 %which{i}, 32
-  %about{i} = or i64 %high{i}, {length}
+                emit!("  %up{i} = shl i64 %which{i}, 32
+  %about{i} = or i64 %up{i}, {length}
   %p{i} = getelementptr i8, ptr %instance, i32 {}
   store i64 %about{i}, ptr %p{i}, align 8", turn.about);
                 continue;
