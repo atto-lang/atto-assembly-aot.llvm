@@ -106,7 +106,9 @@ fn no_pair_of_instructions_shares_a_name() {
             let replies = [first, second].iter().any(|code| code.ends_with(&[0x4e]));
             let mut turn = b"ATAB\x09\x0c\x01\x08\x00\x08".to_vec();
             turn.extend([if replies { 3 } else { 1 }, 2, 2, 3, 0, 1, 0, 2, 1, 2, 0, 1]);
-            turn.extend([first.repeat(8), second.repeat(40), vec![255]].concat());
+            // A body may have 64 steps with the kept tail.
+            let times = if first == second && second[..] == [0x56, 0x57] { 24 } else { 32 };
+            turn.extend([first.repeat(8), second.repeat(times), vec![255]].concat());
             let ir = lower_tenant_module(&[&plain, &tail, &turn], &KEY).unwrap();
             assert_eq!(twice(&ir), [""; 0], "{first:x?} and {second:x?}");
         }

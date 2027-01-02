@@ -876,34 +876,12 @@ pub const ARTIFACT_MARK: &[u8; 16] = b"ATTO-ARTIFACT-1\0";
 ///
 /// Every program is validated here.
 pub fn lower_tenant_module(programs: &[&[u8]], key: &[u8; 32]) -> Result<String, &'static str> {
-    if !(1..=64).contains(&programs.len()) { return Err("program count"); }
     if cfg!(target_endian="big") { return Err("little endian required"); }
     let mut ir = String::from(INTRINSICS);
     let mut kinds = Vec::new();
-    let planned = programs.iter().map(|bytes| Ok(match bytes.get(4) {
-        Some(&3) => Program {
-            memory: 256, parallel: false, message: Type::I32, reply: Type::I32, commits: false, kept: 0, steps: plan(bytes)?, words: None,
-        },
-        Some(4..=9) => structured::plan_tenant(bytes)?,
-        _ => return Err("tenant programs must be v3 to v9"),
-    })).collect::<Result<Vec<Program>, &'static str>>()?;
-    let tails = |program: &Program| program.words.as_ref().and_then(|words| words.tails);
+    let planned = structured::plan_tenant_module(programs)?;
     for (i, (bytes, program)) in programs.iter().zip(&planned).enumerate() {
-        let start = program.words.as_ref().and_then(|words| words.start.as_ref());
-        let steps = || program.steps.iter().chain(start.map_or(&[][..],|start| &start.steps));
-        // An actor with a start step has to get its arguments, and no other can take them.
-        for step in steps() {
-            let (kind, given) = match step {
-                Step::Spawn(kind) => (kind, None),
-                Step::SpawnWords(kind, shape) => (kind, Some((*shape, None))),
-                Step::SpawnTail(kind, most, shape) => (kind, Some((*shape, Some(*most)))),
-                _ => continue,
-            };
-            let kind = planned.get(usize::from(*kind)).ok_or("spawn of an unknown kind")?;
-            let wanted = kind.words.as_ref().and_then(|words| words.start.as_ref()).map(|start| (start.arguments, tails(kind).and_then(|tails| tails.start)));
-            if given != wanted { return Err("spawn with other arguments than the start step takes"); }
-        }
-        let calls = steps().any(Step::uses_slots);
+        let calls = program.bodies().flatten().any(Step::uses_slots);
         let instance = if calls { ACTOR_SLOTS * 8 } else { 0 };
         let flags = RESTARTABLE | if program.parallel { CONCURRENT } else { 0 } | if program.commits { COMMITS } else { 0 };
         if let Some(words) = &program.words {
