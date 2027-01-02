@@ -152,3 +152,63 @@ fn optimizer_keeps_masks_of_eight_bytes_and_the_order_of_a_commit() {
         assert!(after.contains("ptr %reply"), "{target}\n{out}");
     }
 }
+
+/// Uses every instruction of v9, in a start step and in a turn. Memory of 4 KiB, 4,096 bytes of kept words, and every tail.
+/// Accesses are at offsets taken from the message.
+fn v9() -> Vec<u8> {
+    let long = |n: i64| [&[0x60][..], &n.to_le_bytes()].concat();
+    const INPUT: &[u8] = &[0x43, 0];
+    const SLOT: &[u8] = &[1, 3, 0, 0, 0];
+    let body = [
+        &long(100)[..], &[0x48], INPUT, &[0x77], INPUT, &[0x76, 0x4a, 0x49, 0x4a], // take, store a byte, load one, release twice
+        INPUT, INPUT, &[0x75], INPUT, INPUT, &[0x73, 0x31], INPUT, &[0x74, 0x4a], INPUT, &[0x30, 0x23, 0x24, 0x25],
+        INPUT, INPUT, INPUT, &[0x78], INPUT, INPUT, INPUT, &[0x79, 0x4a, 0x4b, 0x4a],
+        SLOT, INPUT, INPUT, INPUT, &[0x4c, 1, 2, 0x23, 0x24, 0x25],
+        SLOT, INPUT, INPUT, INPUT, &[0x4d, 0, 6, 1, 2, 0x23, 0x24, 0x25],
+        &[0x54, 7, 0, 0x55, 0, 0, 0x56, 0x57],
+    ].concat();
+    let turn = [&body[..], INPUT, INPUT, &[0x4e]].concat();
+    [&b"ATAB\x09\x0c\x01\0\x10\x0c\x03\x01\x02\x02\x01\x02\x06\x02"[..], &[0, 0, 0, 1], &body, &[255], &[0, 0, 0, 1], &turn, &[255]].concat()
+}
+
+/// Everything that it defines, it uses, and it asks for nothing else than the two functions of clang itself.
+#[test]
+fn v9_needs_a_tenant_vm() {
+    let v9 = v9();
+    let ir = lower_tenant_module(&[&v9], &KEY).unwrap();
+    for name in ["copy", "compare", "clear", "words"] { assert_eq!(ir.matches(&format!("define internal {} @atto_{name}(", if name == "compare" { "i64" } else { "void" })).count(), 1); }
+    assert!(!lower_tenant_module(&[V7], &KEY).unwrap().contains("@atto_copy"));
+    assert!(lower_binary(&v9).is_err());
+    for end in 0..v9.len() { assert!(lower_tenant_module(&[&v9[..end]], &KEY).is_err()); }
+}
+
+/// A guest may not import anything, and clang makes a library call of a loop or of a large copy if it can.
+#[test]
+#[ignore = "requires clang; run explicitly"]
+fn no_module_calls_a_library() {
+    // 64 KiB of memory, of which 256 bytes are kept. It stores, so every turn clears the rest.
+    let wide = b"ATAB\x07\x10\x01\x02\0\x01\x01\0\0\x02\x01\x43\x73\x43\x75\x43\xff";
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "arm64-apple-macosx11"] {
+        for program in [&wide[..], V7, V5, V4, &v9()] {
+            let out = optimized(&lower_tenant_module(&[program], &KEY).unwrap(), target);
+            let calls: Vec<&str> = out.lines().filter(|l| l.contains("call ") && !l.contains(" asm ") && !l.contains("@atto_") && l.contains('@')).collect();
+            assert!(calls.iter().all(|l| ["@llvm.smul", "@llvm.sadd", "@llvm.ssub", "@llvm.bswap"].iter().any(|name| l.contains(name))
+                || l.contains("@llvm.memcpy") && (1..=64).any(|n| l.contains(&format!("i64 {n}, ")))), "{target}: {calls:#?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires clang; run explicitly"]
+fn optimizer_keeps_the_masks_of_every_loop() {
+    let ir = lower_tenant_module(&[&v9()], &KEY).unwrap();
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let out = optimized(&ir, target);
+        for access in ["u.f", "u.t", "v.f", "v.t", "d.f", "d.t", "e.f", "e.t", "w.left", "w.right", "b.left", "b.right", "c.p"] {
+            let masked = format!("%{access}.masked");
+            assert!(out.contains(&format!("{masked} = and i64 ")) && out.contains(&format!(", i64 {masked}")), "{target}: {access}\n{out}");
+        }
+        // Five plain accesses in each of the two bodies. Some may share a mask, because their offsets are the same.
+        assert!(out.lines().filter(|l| l.contains(" and i64 ") && l.trim_end().ends_with(", 4095")).count() >= 2, "{target}\n{out}");
+    }
+}
