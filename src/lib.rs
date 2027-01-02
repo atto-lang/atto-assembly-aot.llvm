@@ -128,11 +128,11 @@ impl Frame {
     fn inside(&self, ir: &mut String, i: impl std::fmt::Display, at: &str, length: &str) {
         ir.push_str(&format!("  %now{i} = load i64, ptr %used, align 8
   %end{i} = add i64 {at}, {length}
-  %b0{i} = icmp ugt i64 {at}, %now{i}
-  %b1{i} = icmp ugt i64 {length}, %now{i}
-  %b2{i} = icmp ugt i64 %end{i}, %now{i}
-  %b3{i} = or i1 %b0{i}, %b1{i}
-  %bad{i} = or i1 %b3{i}, %b2{i}
+  %far.at{i} = icmp ugt i64 {at}, %now{i}
+  %far.length{i} = icmp ugt i64 {length}, %now{i}
+  %far.end{i} = icmp ugt i64 %end{i}, %now{i}
+  %far.part{i} = or i1 %far.at{i}, %far.length{i}
+  %bad{i} = or i1 %far.part{i}, %far.end{i}
   br i1 %bad{i}, label %bounds{i}, label %valid{i}
 bounds{i}:
   {}
@@ -937,12 +937,12 @@ sized:
 noroom:
   ret i64 -5
 room:
-  %state64 = zext i32 %state to i64
-  %mem = getelementptr i8, ptr %cage, i64 %state64
-  %input64 = zext i32 %input to i64
-  %source = getelementptr i8, ptr %cage, i64 %input64
-  %output64 = zext i32 %output to i64
-  %reply = getelementptr i8, ptr %cage, i64 %output64
+  %state.wide = zext i32 %state to i64
+  %mem = getelementptr i8, ptr %cage, i64 %state.wide
+  %input.wide = zext i32 %input to i64
+  %source = getelementptr i8, ptr %cage, i64 %input.wide
+  %output.wide = zext i32 %output to i64
+  %reply = getelementptr i8, ptr %cage, i64 %output.wide
   %word = load volatile {message}, ptr %source, align 1
 "));
         // From v5 on, programs ask for their input. Memory is shared by turns that overlap.
@@ -1044,29 +1044,29 @@ noroom:
 wrong:
   ret i64 -4
 room:
-  %input64 = zext i32 %input to i64
-  %source = getelementptr i8, ptr %cage, i64 %input64
-  %length64 = zext i32 %input_length to i64
+  %input.wide = zext i32 %input to i64
+  %source = getelementptr i8, ptr %cage, i64 %input.wide
+  %length.given = zext i32 %input_length to i64
   %words = getelementptr i8, ptr %source, i32 8
-  %output64 = zext i32 %output to i64
-  %reply = getelementptr i8, ptr %cage, i64 %output64
+  %output.wide = zext i32 %output to i64
+  %reply = getelementptr i8, ptr %cage, i64 %output.wide
   %stored = getelementptr i8, ptr %instance, i32 {}", started.instance);
     if let Some(tails) = declared.tails {
         // Before anything else, because what this turn sends comes right after its input. Then comes its memory.
-        emit!("  %long = icmp ugt i64 %length64, {room}
+        emit!("  %long = icmp ugt i64 %length.given, {room}
   br i1 %long, label %wrong, label %own.memory
 own.memory:
   %mem = getelementptr i8, ptr %source, i64 {}
-  %given = add i64 %length64, -{}
+  %given = add i64 %length.given, -{}
   %places = getelementptr i8, ptr %stored, i32 {}
   %start.place = getelementptr i8, ptr %places, i32 {}", 2 * tail_room(program.memory), declared.message.bytes(), store.bytes(), Places::of(tails).start,
             room = tail_room(program.memory));
     } else {
-        emit!("  %state64 = zext i32 %state to i64\n  %mem = getelementptr i8, ptr %cage, i64 %state64");
+        emit!("  %state.wide = zext i32 %state to i64\n  %mem = getelementptr i8, ptr %cage, i64 %state.wide");
     }
     // The length first, because a shorter input has no such words. With a tail it may be longer, up to `most` bytes. A shorter
     // one wraps to a very large number then.
-    let expect = |ir: &mut String, tag: &str, shape: Shape, start: bool, most: Option<u32>| ir.push_str(&format!("  %more{tag} = sub i64 %length64, {}
+    let expect = |ir: &mut String, tag: &str, shape: Shape, start: bool, most: Option<u32>| ir.push_str(&format!("  %more{tag} = sub i64 %length.given, {}
   %sized{tag} = icmp ule i64 %more{tag}, {}
   br i1 %sized{tag}, label %header{tag}, label %wrong
 header{tag}:
