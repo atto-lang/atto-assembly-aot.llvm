@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use atto_assembly_validator::structured::{self, Op64, Rmw, Step, Type, ACTOR_SLOTS};
+use atto_assembly_validator::structured::{self, ACTOR_SLOTS, Op64, Program, Rmw, Shape, Step, Type, Words, WORDS};
 use sha2::{Digest, Sha256};
 use std::{io::Write, path::PathBuf, process::{Command, Stdio}};
 
@@ -61,7 +61,7 @@ pub fn lower_binary(bytes: &[u8]) -> Result<String, &'static str> {
 /// Cache artifacts by both module identity and limit.
 pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'static str> {
     if !(4..=256).contains(&limit) { return Err("invalid memory limit"); }
-    if matches!(bytes.get(4), Some(4..=7)) { return Err("v4 to v7 run only in a tenant VM"); }
+    if matches!(bytes.get(4), Some(4..=8)) { return Err("v4 to v8 run only in a tenant VM"); }
     let steps = plan(bytes)?;
     let checked = bytes[4] >= 2;
     let mut ir = String::from(if checked {
@@ -74,7 +74,7 @@ pub fn lower_binary_with_limit(bytes: &[u8], limit: u32) -> Result<String, &'sta
   %slots = alloca [256 x i64], align 8
 ");
     }
-    let result = body(&mut ir, steps, &Frame { tenant: false, restarts: false, size: limit, mask: 255 })?;
+    let result = one(body(&mut ir, 0, &steps, &Frame { tenant: false, restarts: false, size: limit, mask: 255, words: None })?)?;
     ir.push_str(&if checked { format!("  store i32 {result}, ptr %out, align 4\n  ret i32 0\n}}\n") }
         else { format!("  ret i32 {result}\n}}\n") });
     Ok(ir)
@@ -90,6 +90,9 @@ struct Frame {
     size: u32,
     /// Memory size minus one. Eight bytes past the memory must also belong to the region, or four without v7.
     mask: u32,
+    /// The address of the words of this turn's message or of the start arguments, from v8 on. No guest access can reach them.
+    /// In a start step `%first` says whether it runs for the first time.
+    words: Option<&'static str>,
 }
 
 impl Frame {
@@ -133,7 +136,7 @@ aligned{i}:
 
     /// Defines `%at{i}`, the address of an actor slot. A slot number past the table traps, and the
     /// mask keeps a mispredicted check inside the table.
-    fn actor_slot(&self, ir: &mut String, i: usize, slot: &str) {
+    fn actor_slot(&self, ir: &mut String, i: impl std::fmt::Display, slot: &str) {
         ir.push_str(&format!("  %far{i} = icmp uge i32 {slot}, {ACTOR_SLOTS}
   br i1 %far{i}, label %noslot{i}, label %slot{i}
 noslot{i}:
@@ -153,15 +156,43 @@ const STOP: u32 = 40;
 const TRAP: u32 = 48;
 const COMMIT: u32 = 56;
 
-fn body(ir: &mut String, steps: Vec<Step>, frame: &Frame) -> Result<String, &'static str> {
+/// The only result of a program up to v7.
+fn one(results: Vec<String>) -> Result<String, &'static str> { <[String; 1]>::try_from(results).map(|[result]| result).map_err(|_| "result") }
+
+/// Takes the words of a message from the stack. A reference is read from the slot that the program names, and is 0 if that is empty.
+fn operands(ir: &mut String, i: usize, shape: Shape, stack: &mut Vec<String>, frame: &Frame) -> Result<Vec<String>, &'static str> {
+    let first = stack.len().checked_sub(shape.words.into()).ok_or("words")?;
+    let taken = stack.split_off(first);
+    Ok(taken.into_iter().zip(0..).map(|(value, n)| {
+        if !shape.is_actor(n) { return value; }
+        frame.actor_slot(ir, format_args!("{i}.{n}"), &value);
+        ir.push_str(&format!("  %ref{i}.{n} = load atomic i64, ptr %at{i}.{n} seq_cst, align 8\n"));
+        format!("%ref{i}.{n}")
+    }).collect())
+}
+
+/// Write a message where a turn puts what it sends, and have the host take it to `target`. Defines `%took{i}`.
+fn send_words(ir: &mut String, i: usize, shape: Shape, start: bool, words: &[String], target: &str) {
+    ir.push_str(&format!("  store volatile i64 {}, ptr %reply, align 1\n", shape.header(start)));
+    for (n, word) in words.iter().enumerate() {
+        ir.push_str(&format!("  %to{i}.{n} = getelementptr i8, ptr %reply, i32 {}\n  store volatile i64 {word}, ptr %to{i}.{n}, align 1\n", 8 + 8 * n));
+    }
+    ir.push_str(&format!("  %send{i} = getelementptr i8, ptr %api, i32 {SEND}
+  %sends{i} = load ptr, ptr %send{i}, align 8
+  %took{i} = call i32 %sends{i}(i64 {target}, i32 %output, i32 {})
+", shape.bytes()));
+}
+
+/// `base` is the number of the first step. Two bodies in one function need numbers that do not overlap.
+fn body(ir: &mut String, base: usize, steps: &[Step], frame: &Frame) -> Result<Vec<String>, &'static str> {
     use Step::*;
     let mut stack = Vec::<String>::new();
     let mut blocks = Vec::new();
     let mut loops = Vec::new();
     macro_rules! emit { ($($t:tt)*) => {{ ir.push_str(&format!($($t)*)); ir.push('\n'); }} }
-    for (i, op) in steps.into_iter().enumerate() {
+    for (&op, i) in steps.iter().zip(base..) {
         let v = format!("%v{i}");
-        if !frame.tenant && matches!(op, Spawn(_) | Send | Send64 | Stop | Myself | Input | Input64) { return Err("host"); }
+        if !frame.tenant && (op.uses_slots() || matches!(op, Input | Input64)) { return Err("host"); }
         match op {
             Const(n) => { stack.push(n.to_string()); continue; }
             Const64(n) => { stack.push(n.to_string()); continue; }
@@ -232,6 +263,59 @@ next{i}:");
   store atomic i64 %me{i}, ptr %at{i} seq_cst, align 8");
                 continue;
             }
+            SendWords(shape) => {
+                let words = operands(ir, i, shape, &mut stack, frame)?;
+                frame.actor_slot(ir, i, &stack.pop().ok_or("slot")?);
+                // An empty slot gives 0 without calling the host.
+                emit!("  %target{i} = load atomic i64, ptr %at{i} seq_cst, align 8
+  %some{i} = icmp ne i64 %target{i}, 0
+  br i1 %some{i}, label %call{i}, label %done{i}
+call{i}:");
+                send_words(ir, i, shape, false, &words, &format!("%target{i}"));
+                emit!("  %yes{i} = icmp ne i32 %took{i}, 0
+  %one{i} = zext i1 %yes{i} to i32
+  br label %done{i}
+done{i}:
+  {v} = phi i32 [ 0, %slot{i} ], [ %one{i}, %call{i} ]");
+            }
+            SpawnWords(kind, shape) => {
+                let words = operands(ir, i, shape, &mut stack, frame)?;
+                frame.actor_slot(ir, i, &stack.pop().ok_or("slot")?);
+                // The actor is in its slot only once it has its arguments. One that cannot get them never runs.
+                emit!("  %field{i} = getelementptr i8, ptr %api, i32 {SPAWN}
+  %f{i} = load ptr, ptr %field{i}, align 8
+  %actor{i} = call i64 %f{i}(i32 {kind})
+  %some{i} = icmp ne i64 %actor{i}, 0
+  br i1 %some{i}, label %made{i}, label %done{i}
+made{i}:");
+                send_words(ir, i, shape, true, &words, &format!("%actor{i}"));
+                emit!("  %yes{i} = icmp ne i32 %took{i}, 0
+  br i1 %yes{i}, label %filled{i}, label %refused{i}
+filled{i}:
+  store atomic i64 %actor{i}, ptr %at{i} seq_cst, align 8
+  br label %done{i}
+refused{i}:
+  %stop{i} = getelementptr i8, ptr %api, i32 {STOP}
+  %stops{i} = load ptr, ptr %stop{i}, align 8
+  %stopped{i} = call i32 %stops{i}(i64 %actor{i})
+  br label %done{i}
+done{i}:
+  {v} = phi i32 [ 0, %slot{i} ], [ 1, %filled{i} ], [ 0, %refused{i} ]");
+            }
+            Word(n) => {
+                let words = frame.words.ok_or("words")?;
+                emit!("  %p{i} = getelementptr i8, ptr {words}, i32 {}
+  {v} = load volatile i64, ptr %p{i}, align 1", 8 * u32::from(n));
+            }
+            Receive(n) => {
+                let words = frame.words.ok_or("words")?;
+                frame.actor_slot(ir, i, &stack.pop().ok_or("slot")?);
+                emit!("  %p{i} = getelementptr i8, ptr {words}, i32 {}
+  %actor{i} = load volatile i64, ptr %p{i}, align 1
+  store atomic i64 %actor{i}, ptr %at{i} seq_cst, align 8", 8 * u32::from(n));
+                continue;
+            }
+            First => { stack.push("%first".into()); continue; }
             Input | Input64 => { stack.push("%word".into()); continue; }
             AtomicLoad => {
                 frame.address(ir, i, &stack.pop().ok_or("address")?, 4, true);
@@ -384,8 +468,7 @@ ok{i}:
         }
         stack.push(v);
     }
-    let [result] = stack.as_slice() else { return Err("result"); };
-    Ok(result.clone())
+    Ok(stack)
 }
 
 /// Defines `%v{i}`. Traps instead of wrapping: 1 zero divisor, 2 no room in an i64 and 8 shift count.
@@ -472,50 +555,50 @@ impl Store {
     }
 
     /// Loads what the last turn that finished kept. A turn that failed may have left anything in the memory
-    /// and in the slots, so each turn starts from that.
-    fn load(&self, ir: &mut String, stores: bool) {
+    /// and in the slots, so each turn starts from that. `%stored` is the address of the version, and `tag` ends every name.
+    fn load(&self, ir: &mut String, tag: &str, stores: bool) {
         if self.parallel { return; }
-        ir.push_str(&format!("  %stored = getelementptr i8, ptr %instance, i32 {}
-  %version = load atomic i32, ptr %stored acquire, align 8
-", self.slots));
-        self.copy_of(ir, "old", "%version");
-        copy(ir, "%mem", "%old", self.kept);
-        copy(ir, "%instance", "%old.slots", self.slots);
+        ir.push_str(&format!("  %version{tag} = load atomic i32, ptr %stored acquire, align 8\n"));
+        let old = format!("old{tag}");
+        self.copy_of(ir, &old, &format!("%version{tag}"));
+        copy(ir, "%mem", &format!("%{old}"), self.kept);
+        copy(ir, "%instance", &format!("%{old}.slots"), self.slots);
         if stores && self.kept < self.memory {
-            ir.push_str(&format!("  %rest = getelementptr i8, ptr %mem, i32 {}
-  call void @llvm.memset.p0.i64(ptr %rest, i8 0, i64 {}, i1 false)
+            ir.push_str(&format!("  %rest{tag} = getelementptr i8, ptr %mem, i32 {}
+  call void @llvm.memset.p0.i64(ptr %rest{tag}, i8 0, i64 {}, i1 false)
 ", self.kept, self.memory - self.kept));
         }
     }
 
-    /// Writes the copy that is not in use and has the host switch to it.
-    fn commit(&self, ir: &mut String, message: Type) {
-        let _ = message;
-        if self.parallel { ir.push_str("  %next = add i32 1, 0\n"); } else {
+    /// Writes the copy that is not in use and has the host switch to it. `word` is the type and name of the value that a test can
+    /// make this fail on.
+    fn commit(&self, ir: &mut String, tag: &str, word: Option<(&str, &str)>) {
+        let _ = word;
+        if self.parallel { ir.push_str(&format!("  %next{tag} = add i32 1, 0\n")); } else {
             // 0 would mean that nothing was ever kept.
-            ir.push_str("  %after = add i32 %version, 1
-  %wrapped = icmp eq i32 %after, 0
-  %next.safe = select i1 %wrapped, i32 2, i32 %after
-");
-            #[cfg(feature = "commit-test")]
-            let next = if matches!(FAULT.get(), Some((_, true))) { "1" } else { "%next.safe" };
-            #[cfg(not(feature = "commit-test"))]
-            let next = "%next.safe";
-            ir.push_str(&format!("  %next = add i32 {next}, 0\n"));
-            self.copy_of(ir, "new", "%next");
-            let half = self.kept / 16 * 8;
-            copy(ir, "%new", "%mem", half);
-            #[cfg(feature = "commit-test")]
-            commit_fault(ir, message);
-            ir.push_str(&format!("  %new.half = getelementptr i8, ptr %new, i32 {half}
-  %mem.half = getelementptr i8, ptr %mem, i32 {half}
+            ir.push_str(&format!("  %after{tag} = add i32 %version{tag}, 1
+  %wrapped{tag} = icmp eq i32 %after{tag}, 0
+  %next.safe{tag} = select i1 %wrapped{tag}, i32 2, i32 %after{tag}
 "));
-            copy(ir, "%new.half", "%mem.half", self.kept - half);
-            copy(ir, "%new.slots", "%instance", self.slots);
+            let next = format!("%next.safe{tag}");
+            #[cfg(feature = "commit-test")]
+            let next = if matches!(FAULT.get(), Some((_, true))) { "1".into() } else { next };
+            ir.push_str(&format!("  %next{tag} = add i32 {next}, 0\n"));
+            let new = format!("new{tag}");
+            self.copy_of(ir, &new, &format!("%next{tag}"));
+            let half = self.kept / 16 * 8;
+            copy(ir, &format!("%{new}"), "%mem", half);
+            #[cfg(feature = "commit-test")]
+            commit_fault(ir, tag, word);
+            ir.push_str(&format!("  %{new}.half = getelementptr i8, ptr %{new}, i32 {half}
+  %mem.half{tag} = getelementptr i8, ptr %mem, i32 {half}
+"));
+            copy(ir, &format!("%{new}.half"), &format!("%mem.half{tag}"), self.kept - half);
+            copy(ir, &format!("%{new}.slots"), "%instance", self.slots);
         }
-        ir.push_str(&format!("  %commit.field = getelementptr i8, ptr %api, i32 {COMMIT}
-  %commit = load ptr, ptr %commit.field, align 8
-  call void %commit(i32 0, i32 %next)
+        ir.push_str(&format!("  %commit.field{tag} = getelementptr i8, ptr %api, i32 {COMMIT}
+  %commit{tag} = load ptr, ptr %commit.field{tag}, align 8
+  call void %commit{tag}(i32 0, i32 %next{tag})
 "));
     }
 }
@@ -524,12 +607,11 @@ impl Store {
 thread_local! { static FAULT: std::cell::Cell<Option<(i64, bool)>> = const { std::cell::Cell::new(None) }; }
 
 #[cfg(feature = "commit-test")]
-fn commit_fault(ir: &mut String, message: Type) {
-    let Some((value, _)) = FAULT.get() else { return };
-    let ty = llvm(message);
-    ir.push_str(&format!("  %fault.hit = icmp eq {ty} %word, {value}
-  br i1 %fault.hit, label %failed, label %nofault
-nofault:
+fn commit_fault(ir: &mut String, tag: &str, word: Option<(&str, &str)>) {
+    let (Some((value, _)), Some((ty, word))) = (FAULT.get(), word) else { return };
+    ir.push_str(&format!("  %fault.hit{tag} = icmp eq {ty} {word}, {value}
+  br i1 %fault.hit{tag}, label %failed, label %nofault{tag}
+nofault{tag}:
 "));
 }
 
@@ -540,6 +622,8 @@ pub const TENANT_GUEST_ABI: u32 = 4;
 /// Follows guest memory. A masked access may touch eight of these; 16 keeps the runtime's alignment.
 const TENANT_PADDING_BYTES: u32 = 16;
 const TENANT_SCRATCH_BYTES: u32 = 64;
+/// From v8 on. Two times the longest message, which has 16 words after its first eight bytes, in a multiple of 16.
+const TENANT_WORDS_SCRATCH_BYTES: u32 = 2 * (8 + 8 * WORDS as u32).next_multiple_of(16);
 /// Largest stack frame a turn may have. It must stay well below the host's 1 MiB stack guard, so that no
 /// frame can reach past the guard. clang refuses a larger one.
 const TENANT_FRAME_BYTES: u32 = 64 << 10;
@@ -555,7 +639,7 @@ pub const ARTIFACT_MARK: &[u8; 16] = b"ATTO-ARTIFACT-1\0";
 /// The LLVM IR of a tenant VM guest module, carrying `key`. Program `i` becomes actor kind `i`.
 ///
 /// It means the same as the module that `compile_tenant_module` of the Cranelift backend builds: the
-/// same exports, memory, statuses and host calls. See atto-assembly `spec/v5-tenant.md` and `spec/v7-actors.md`.
+/// same exports, memory, statuses and host calls. See atto-assembly `spec/v5-tenant.md`, `spec/v7-actors.md` and `spec/v8-words.md`.
 ///
 /// Every program is validated here.
 pub fn lower_tenant_module(programs: &[&[u8]], key: &[u8; 32]) -> Result<String, &'static str> {
@@ -563,19 +647,34 @@ pub fn lower_tenant_module(programs: &[&[u8]], key: &[u8; 32]) -> Result<String,
     if cfg!(target_endian="big") { return Err("little endian required"); }
     let mut ir = String::from(INTRINSICS);
     let mut kinds = Vec::new();
-    for (i, bytes) in programs.iter().enumerate() {
-        let program = match bytes.get(4) {
-            Some(&3) => structured::Program {
-                memory: 256, parallel: false, message: Type::I32, reply: Type::I32, commits: false, kept: 0, steps: plan(bytes)?,
-            },
-            Some(4..=7) => structured::plan_tenant(bytes)?,
-            _ => return Err("tenant programs must be v3 to v7"),
-        };
-        if program.steps.iter().any(|s| matches!(s, Step::Spawn(kind) if usize::from(*kind) >= programs.len())) {
-            return Err("spawn of an unknown kind");
+    let planned = programs.iter().map(|bytes| Ok(match bytes.get(4) {
+        Some(&3) => Program {
+            memory: 256, parallel: false, message: Type::I32, reply: Type::I32, commits: false, kept: 0, steps: plan(bytes)?, words: None,
+        },
+        Some(4..=8) => structured::plan_tenant(bytes)?,
+        _ => return Err("tenant programs must be v3 to v8"),
+    })).collect::<Result<Vec<Program>, &'static str>>()?;
+    for (i, (bytes, program)) in programs.iter().zip(&planned).enumerate() {
+        let start = program.words.as_ref().and_then(|words| words.start.as_ref());
+        let steps = || program.steps.iter().chain(start.map_or(&[][..],|start| &start.steps));
+        // An actor with a start step has to get its arguments, and no other can take them.
+        for step in steps() {
+            let (kind, given) = match step { Step::Spawn(kind) => (kind, None), Step::SpawnWords(kind, shape) => (kind, Some(*shape)), _ => continue };
+            let kind = planned.get(usize::from(*kind)).ok_or("spawn of an unknown kind")?;
+            let wanted = kind.words.as_ref().and_then(|words| words.start.as_ref()).map(|start| start.arguments);
+            if given != wanted { return Err("spawn with other arguments than the start step takes"); }
         }
-        let calls = program.steps.iter().any(Step::uses_slots);
+        let calls = steps().any(Step::uses_slots);
         let instance = if calls { ACTOR_SLOTS * 8 } else { 0 };
+        let flags = RESTARTABLE | if program.parallel { CONCURRENT } else { 0 } | if program.commits { COMMITS } else { 0 };
+        if let Some(words) = &program.words {
+            let started = Started::of(program, instance);
+            let store = Store { kept: program.kept, slots: started.kept, memory: program.memory, parallel: program.parallel };
+            words_turn(&mut ir, i, program, words, &started, &store)?;
+            kinds.push(format!("{KIND} {{ ptr @atto_turn_{i}, i32 {}, i32 0, i32 {TENANT_WORDS_SCRATCH_BYTES}, i32 {}, i32 {}, i32 {flags} }}",
+                program.memory + TENANT_PADDING_BYTES, started.instance, store.bytes()));
+            continue;
+        }
         let (input_bytes, reply_bytes) = (program.message.bytes(), program.reply.bytes());
         // Messages are sent from there too. Checked first, so that a turn that has committed can reply.
         let wide = program.reply == Type::I64 || program.steps.iter().any(|s| matches!(s, Step::Send64));
@@ -607,23 +706,15 @@ room:
         if bytes[4] < 5 { ir.push_str("  store volatile i32 %word, ptr %mem, align 1\n"); }
         let store = program.commits.then_some(Store { kept: program.kept, slots: instance, memory: program.memory, parallel: program.parallel });
         if let Some(store) = &store {
-            store.load(&mut ir, program.steps.iter().any(Step::writes_memory));
+            ir.push_str(&format!("  %stored = getelementptr i8, ptr %instance, i32 {instance}\n"));
+            store.load(&mut ir, "", program.steps.iter().any(Step::writes_memory));
         }
-        let frame = Frame { tenant: true, restarts: program.commits, size: program.memory, mask: program.memory - 1 };
-        let result = body(&mut ir, program.steps, &frame)?;
-        if let Some(store) = &store { store.commit(&mut ir, program.message); }
+        let frame = Frame { tenant: true, restarts: program.commits, size: program.memory, mask: program.memory - 1, words: None };
+        let result = one(body(&mut ir, 0, &program.steps, &frame)?)?;
+        if let Some(store) = &store { store.commit(&mut ir, "", Some((message, "%word"))); }
         ir.push_str(&format!("  store volatile {reply} {result}, ptr %reply, align 1\n  ret i64 {reply_bytes}\n"));
-        if program.commits {
-            // The host does not come back. If it did, this would still be an error, and nothing was committed.
-            ir.push_str(&format!("failed:
-  %trap.field = getelementptr i8, ptr %api, i32 {TRAP}
-  %trap = load ptr, ptr %trap.field, align 8
-  call void %trap()
-  ret i64 -8
-"));
-        }
+        if program.commits { failed(&mut ir); }
         ir.push_str("}\n");
-        let flags = RESTARTABLE | if program.parallel { CONCURRENT } else { 0 } | if program.commits { COMMITS } else { 0 };
         let stored = store.map_or(0, |s| s.bytes());
         // OresVmGuestKind: turn, state, heap, scratch, instance, stored, flags
         kinds.push(format!("{KIND} {{ ptr @atto_turn_{i}, i32 {}, i32 0, i32 {TENANT_SCRATCH_BYTES}, i32 {instance}, i32 {stored}, i32 {flags} }}",
@@ -638,6 +729,128 @@ room:
 ", kinds.join(", ")));
     Ok(ir)
 }
+/// The host does not come back. If it did, this would still be an error, and nothing was committed.
+fn failed(ir: &mut String) {
+    ir.push_str(&format!("failed:
+  %trap.field = getelementptr i8, ptr %api, i32 {TRAP}
+  %trap = load ptr, ptr %trap.field, align 8
+  call void %trap()
+  ret i64 -8
+"));
+}
+
+/// Where the instance of an actor has what its start step needs, after the actor slots. `kept` bytes of the instance are part of
+/// the state: the slots, the arguments and a word that is 1 once the step has succeeded. The word after them is not: it is 1 once
+/// the step has run since the last restart.
+struct Started { arguments: u32, done: u32, begun: u32, kept: u32, instance: u32 }
+
+impl Started {
+    fn of(program: &Program, slots: u32) -> Started {
+        let Some(start) = program.words.as_ref().and_then(|words| words.start.as_ref()) else {
+            return Started { arguments: slots, done: slots, begun: slots, kept: slots, instance: slots };
+        };
+        let done = slots + 8 * u32::from(start.arguments.words);
+        Started { arguments: slots, done, begun: done + 8, kept: done + 8, instance: done + 16 }
+    }
+}
+
+/// A turn of a v8 program. An actor with a start step gets its arguments as its first message. They are kept before the step
+/// runs, so that it can run again with them after a restart. That happens before the next message, in the same turn.
+fn words_turn(ir: &mut String, i: usize, program: &Program, declared: &Words, started: &Started, store: &Store) -> Result<(), &'static str> {
+    macro_rules! emit { ($($t:tt)*) => {{ ir.push_str(&format!($($t)*)); ir.push('\n'); }} }
+    let start = declared.start.as_ref();
+    let steps = || program.steps.iter().chain(start.map_or(&[][..],|start| &start.steps));
+    // Checked first, so that a turn that has committed can reply. Messages are sent from here too.
+    let room = steps().filter_map(|step| match step {
+        Step::SendWords(shape) | Step::SpawnWords(_, shape) => Some(shape.bytes()),
+        _ => None,
+    }).chain([8 * u32::from(declared.reply)]).max().unwrap_or(0);
+    let clears = steps().any(Step::writes_memory);
+    // The three offsets into the cage come from the host, not the guest.
+    emit!("define internal i64 @atto_turn_{i}(ptr %api, ptr %instance, ptr %cage, i64 %self, i32 %state, i32 %input, i32 %input_length, i32 %output, i32 %capacity) nounwind \"warn-stack-size\"=\"{TENANT_FRAME_BYTES}\" {{
+entry:
+  %slots = alloca [1024 x i64], align 8
+  %short = icmp ult i32 %capacity, {room}
+  br i1 %short, label %noroom, label %room
+noroom:
+  ret i64 -5
+wrong:
+  ret i64 -4
+room:
+  %state64 = zext i32 %state to i64
+  %mem = getelementptr i8, ptr %cage, i64 %state64
+  %input64 = zext i32 %input to i64
+  %source = getelementptr i8, ptr %cage, i64 %input64
+  %words = getelementptr i8, ptr %source, i32 8
+  %output64 = zext i32 %output to i64
+  %reply = getelementptr i8, ptr %cage, i64 %output64
+  %stored = getelementptr i8, ptr %instance, i32 {}", started.instance);
+    // The length first, because a shorter input has no such words.
+    let expect = |ir: &mut String, tag: &str, shape: Shape, start: bool| ir.push_str(&format!("  %sized{tag} = icmp eq i32 %input_length, {}
+  br i1 %sized{tag}, label %header{tag}, label %wrong
+header{tag}:
+  %shape{tag} = load volatile i64, ptr %source, align 1
+  %fits{tag} = icmp eq i64 %shape{tag}, {}
+  br i1 %fits{tag}, label %taken{tag}, label %wrong
+taken{tag}:
+", shape.bytes(), shape.header(start)));
+    // What a test can make a commit fail on.
+    let word = |ir: &mut String, tag: &str, shape: Shape, words: &str| -> Option<String> {
+        if !cfg!(feature = "commit-test") || shape.words == 0 || shape.is_actor(0) { return None; }
+        ir.push_str(&format!("  %word{tag} = load volatile i64, ptr {words}, align 1\n"));
+        Some(format!("%word{tag}"))
+    };
+    let frame = |words| Frame { tenant: true, restarts: true, size: program.memory, mask: program.memory - 1, words: Some(words) };
+    if let Some(start) = start {
+        emit!("  %seen = load atomic i32, ptr %stored acquire, align 8
+  %arguments = getelementptr i8, ptr %instance, i32 {}
+  %done = getelementptr i8, ptr %instance, i32 {}
+  %begun = getelementptr i8, ptr %instance, i32 {}
+  %fresh = icmp eq i32 %seen, 0
+  br i1 %fresh, label %arrive, label %again
+arrive:", started.arguments, started.done, started.begun);
+        expect(ir, ".a", start.arguments, true);
+        store.load(ir, ".a", clears);
+        copy(ir, "%arguments", "%words", 8 * u32::from(start.arguments.words));
+        store.commit(ir, ".a", None);
+        emit!("  br label %begin
+again:
+  %ran = load i32, ptr %begun, align 8
+  %runs = icmp eq i32 %ran, 0
+  br i1 %runs, label %begin, label %ordinary
+begin:");
+        // Whether this turn's message is the arguments.
+        emit!("  %own = phi i1 [ true, %taken.a ], [ false, %again ]");
+        store.load(ir, ".s", clears);
+        emit!("  %was = load i32, ptr %done, align 8
+  %never = icmp eq i32 %was, 0
+  %first = zext i1 %never to i32");
+        if !body(ir, program.steps.len(), &start.steps, &frame("%arguments"))?.is_empty() { return Err("result of the start step"); }
+        emit!("  store i64 1, ptr %done, align 8");
+        let fault = word(ir, ".s", start.arguments, "%arguments");
+        store.commit(ir, ".s", fault.as_deref().map(|word| ("i64", word)));
+        emit!("  store i64 1, ptr %begun, align 8
+  br i1 %own, label %started, label %ordinary
+started:
+  ret i64 0
+ordinary:");
+    }
+    expect(ir, "", declared.message, false);
+    store.load(ir, "", clears);
+    let reply = body(ir, 0, &program.steps, &frame("%words"))?;
+    if reply.len() != usize::from(declared.reply) { return Err("reply"); }
+    let fault = word(ir, "", declared.message, "%words");
+    store.commit(ir, "", fault.as_deref().map(|word| ("i64", word)));
+    for (n, word) in reply.iter().enumerate() {
+        emit!("  %reply.{n} = getelementptr i8, ptr %reply, i32 {}
+  store volatile i64 {word}, ptr %reply.{n}, align 1", 8 * n);
+    }
+    emit!("  ret i64 {}", 8 * reply.len());
+    failed(ir);
+    ir.push_str("}\n");
+    Ok(())
+}
+
 const INTRINSICS: &str = "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
 declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)
 declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)
@@ -689,7 +902,7 @@ impl Clang {
         part(include_bytes!("../Cargo.toml")); // pins the validator
         part(&self.version); // names the target too
         part(self.flags.join(" ").as_bytes());
-        for n in [TENANT_GUEST_ABI, TENANT_PADDING_BYTES, TENANT_SCRATCH_BYTES, TENANT_FRAME_BYTES, ACTOR_SLOTS] { part(&n.to_le_bytes()); }
+        for n in [TENANT_GUEST_ABI, TENANT_PADDING_BYTES, TENANT_SCRATCH_BYTES, TENANT_WORDS_SCRATCH_BYTES, TENANT_FRAME_BYTES, ACTOR_SLOTS] { part(&n.to_le_bytes()); }
         part(&(programs.len() as u64).to_le_bytes());
         for program in programs { part(program); }
         #[cfg(feature = "commit-test")]
@@ -697,7 +910,7 @@ impl Clang {
         hash.finalize().into()
     }
 
-    /// Compile v3 to v7 programs into one object that exports `ores_vm_guest_module` and
+    /// Compile v3 to v8 programs into one object that exports `ores_vm_guest_module` and
     /// `atto_artifact_key`. See [`lower_tenant_module`].
     pub fn compile_tenant_module(&self, programs: &[&[u8]]) -> Result<Vec<u8>, String> {
         let ir = lower_tenant_module(programs, &self.tenant_artifact_key(programs))?;

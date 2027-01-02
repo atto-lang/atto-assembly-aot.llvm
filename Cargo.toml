@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 sha2 = "0.10"
 atto-assembly = { git = "https://github.com/atto-lang/atto-assembly.rs", rev = "2cedcde0e9d383dfa52f9aecae7b6f78d4b4bf3f" }
-atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "c52bcd5a6e31cf408ee082a87d5385dddbed311d" }
+atto-assembly-validator = { git = "https://github.com/atto-lang/atto-assembly-validator.rs", rev = "6d1f20dd7d6ef948b8faaff30284180870c2c78c" }
 
 [features]
 # Lets a test make a turn fail in the middle of a commit. Never for real programs.
