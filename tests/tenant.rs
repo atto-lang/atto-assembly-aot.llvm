@@ -208,6 +208,11 @@ fn optimizer_keeps_the_masks_of_every_loop() {
             let masked = format!("%{access}.masked");
             assert!(out.contains(&format!("{masked} = and i64 ")) && out.contains(&format!(", i64 {masked}")), "{target}: {access}\n{out}");
         }
+        // The place of the kept tail, where it is read and where it is written, in each of the two bodies.
+        // Clang may make it a choice between two constants.
+        let places = out.lines().filter(|l| l.contains(" and i64 %which.opaque") && l.trim_end().ends_with(", 1")
+            || l.contains(" trunc i64 %which.opaque") && l.trim_end().ends_with(" to i1")).count();
+        assert_eq!((places, out.matches("%which.opaque").count()), (4, 8), "{target}\n{out}");
         // Five plain accesses in each of the two bodies. Some may share a mask, because their offsets are the same.
         assert!(out.lines().filter(|l| l.contains(" and i64 ") && l.trim_end().ends_with(", 4095")).count() >= 2, "{target}\n{out}");
     }
